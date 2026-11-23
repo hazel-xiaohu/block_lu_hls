@@ -166,6 +166,111 @@ struct CacheStats {
 
 enum class Kind : uint8_t { L = 0, U = 1, A = 2 };
 
+struct SramStats {
+  uint64_t l_ddr_to_shared = 0;
+  uint64_t u_ddr_to_shared = 0;
+  uint64_t a_ddr_to_shared = 0;
+  uint64_t shared_to_ddr = 0;
+  uint64_t shared_to_local = 0;
+  uint64_t local_to_shared = 0;
+  uint64_t local_to_pe_records = 0;
+  uint64_t pe_to_local_records = 0;
+  uint64_t peak_lines = 0;
+  uint64_t peak_local_lines = 0;
+  uint64_t replacements = 0;
+};
+
+// Explicitly moved lines remain resident across task boundaries. A later move
+// only replaces lines when capacity is needed; replacement is fully-associative
+// LRU. Dirty A lines are returned from the PE-local memory before they are
+// written back to DDR on replacement or final flush.
+class ExplicitSram {
+ public:
+  ExplicitSram(uint32_t total_lines, uint32_t capacity_lines)
+      : capacity_(capacity_lines), prev_(total_lines, -1), next_(total_lines, -1),
+        flags_(total_lines, 0) {
+    if (capacity_ == 0) throw std::runtime_error("SRAM capacity must contain at least one line");
+  }
+
+  void fetch_from_ddr(uint32_t line, Kind kind) {
+    uint8_t &flag = flags_[line];
+    if ((flag & 1U) != 0U) {
+      promote(line);
+      return;
+    }
+    if (kind == Kind::L) ++stats_.l_ddr_to_shared;
+    else if (kind == Kind::U) ++stats_.u_ddr_to_shared;
+    else ++stats_.a_ddr_to_shared;
+    if (size_ == capacity_) {
+      const uint32_t victim = static_cast<uint32_t>(tail_);
+      if ((flags_[victim] & 2U) != 0U) ++stats_.shared_to_ddr;
+      flags_[victim] = 0;
+      const int32_t new_tail = prev_[victim];
+      prev_[victim] = next_[victim] = -1;
+      tail_ = new_tail;
+      if (tail_ >= 0) next_[tail_] = -1;
+      --size_;
+      ++stats_.replacements;
+    }
+    flag = 1U;
+    prev_[line] = -1;
+    next_[line] = head_;
+    if (head_ >= 0) prev_[head_] = static_cast<int32_t>(line);
+    head_ = static_cast<int32_t>(line);
+    if (tail_ < 0) tail_ = static_cast<int32_t>(line);
+    ++size_;
+    stats_.peak_lines = std::max<uint64_t>(stats_.peak_lines, size_);
+  }
+
+  void return_dirty_from_local(uint32_t line) {
+    if ((flags_[line] & 1U) == 0U) throw std::runtime_error("PE wrote an A line absent from shared memory");
+    flags_[line] |= 2U;
+    ++stats_.local_to_shared;
+  }
+
+  void stage_to_local(uint64_t lines, uint64_t updates) {
+    stats_.shared_to_local += lines;
+    stats_.peak_local_lines = std::max(stats_.peak_local_lines, lines);
+    stats_.local_to_pe_records += 3 * updates;
+    stats_.pe_to_local_records += updates;
+  }
+
+  void release(uint32_t line) {
+    if ((flags_[line] & 1U) == 0U) return;
+    if ((flags_[line] & 2U) != 0U) ++stats_.shared_to_ddr;
+    unlink(line);
+    flags_[line] = 0;
+    --size_;
+  }
+
+  void flush() {
+    while (tail_ >= 0) release(static_cast<uint32_t>(tail_));
+  }
+  const SramStats &stats() const { return stats_; }
+
+ private:
+  void unlink(uint32_t line) {
+    const int32_t p = prev_[line], n = next_[line];
+    if (p >= 0) next_[p] = n; else head_ = n;
+    if (n >= 0) prev_[n] = p; else tail_ = p;
+    prev_[line] = next_[line] = -1;
+  }
+  void promote(uint32_t line) {
+    if (head_ == static_cast<int32_t>(line)) return;
+    unlink(line);
+    prev_[line] = -1;
+    next_[line] = head_;
+    if (head_ >= 0) prev_[head_] = static_cast<int32_t>(line);
+    head_ = static_cast<int32_t>(line);
+    if (tail_ < 0) tail_ = static_cast<int32_t>(line);
+  }
+  uint32_t capacity_, size_ = 0;
+  int32_t head_ = -1, tail_ = -1;
+  std::vector<int32_t> prev_, next_;
+  std::vector<uint8_t> flags_;
+  SramStats stats_;
+};
+
 // Both helpers operate on unsigned values; all callers provide nonzero
 // alignment/divisor values.
 uint64_t align_up(uint64_t value, uint64_t alignment) {
@@ -698,6 +803,111 @@ Pattern build_pattern(const std::string &path, uint32_t block_size, uint32_t seg
 }
 
 using SimulationResult = std::pair<MethodStats, std::vector<CacheResult>>;
+uint32_t target_line(const Pattern &p, uint32_t i, uint32_t j);
+
+struct SramResult {
+  std::string method;
+  uint64_t capacity_bytes;
+  SramStats stats;
+  uint64_t oversized_tasks = 0;
+};
+
+Kind line_kind(const Pattern &p, uint32_t line) {
+  if (line < p.u_base) return Kind::L;
+  if (line < p.a_base) return Kind::U;
+  return Kind::A;
+}
+
+std::vector<uint32_t> block_footprint(const Pattern &p, const BlockTask &task,
+                                      std::vector<uint32_t> &stamp, uint32_t token) {
+  std::vector<uint32_t> lines;
+  auto add = [&](uint32_t line) {
+    if (stamp[line] != token) {
+      stamp[line] = token;
+      lines.push_back(line);
+    }
+  };
+  for (const BlockContribution &c : task.contributions) {
+    const auto &ls = p.active_lower[c.k];
+    const auto &us = p.active_upper[c.k];
+    for (uint32_t li = c.l.begin; li < c.l.end; ++li) {
+      const Entry &l = ls[li];
+      for (uint32_t ui = c.u.begin; ui < c.u.end; ++ui) {
+        const Entry &u = us[ui];
+        add(l.line);
+        add(u.line);
+        add(target_line(p, l.index, u.index));
+      }
+    }
+  }
+  std::sort(lines.begin(), lines.end());
+  return lines;
+}
+
+uint64_t segment_task_updates(const SegmentTask &task) {
+  uint64_t updates = 0;
+  for (const SegmentContribution &c : task.contributions) updates += c.l.end - c.l.begin;
+  return updates;
+}
+
+uint64_t block_task_updates(const BlockTask &task) {
+  uint64_t updates = 0;
+  for (const BlockContribution &c : task.contributions) {
+    updates += static_cast<uint64_t>(c.l.end - c.l.begin) * (c.u.end - c.u.begin);
+  }
+  return updates;
+}
+
+std::vector<SramResult> simulate_explicit_sram(const Pattern &p,
+                                               const std::vector<uint64_t> &capacities) {
+  std::vector<SramResult> results;
+  for (uint64_t capacity : capacities) {
+    if (capacity % kLineBytes != 0) throw std::runtime_error("SRAM capacity is not line aligned");
+    const uint32_t capacity_lines = static_cast<uint32_t>(capacity / kLineBytes);
+    for (bool segment : {true, false}) {
+      ExplicitSram sram(p.total_lines, capacity_lines);
+      uint64_t oversized = 0;
+      std::vector<uint32_t> footprint_stamp(p.total_lines, 0);
+      uint32_t footprint_token = 0;
+      const size_t task_count = segment ? p.segment_tasks.size() : p.block_tasks.size();
+      for (size_t ti = 0; ti < task_count; ++ti) {
+        std::vector<uint32_t> lines;
+        uint64_t task_updates = 0;
+        if (segment) {
+          const SegmentTask &task = p.segment_tasks[ti];
+          lines = task.footprint_lines;
+          task_updates = segment_task_updates(task);
+        } else {
+          if (++footprint_token == 0) {
+            std::fill(footprint_stamp.begin(), footprint_stamp.end(), 0);
+            footprint_token = 1;
+          }
+          const BlockTask &task = p.block_tasks[ti];
+          lines = block_footprint(p, task, footprint_stamp, footprint_token);
+          task_updates = block_task_updates(task);
+        }
+        // A Segment/Block is the explicit movement unit. Do not silently split
+        // it: report that this capacity cannot implement the requested move.
+        if (lines.size() > capacity_lines) {
+          ++oversized;
+          continue;
+        }
+        // The task's complete working set is staged DDR->shared (on misses),
+        // then shared->one PE-local scratchpad. PE performs three record reads
+        // (L, U, old A) and one record write (new A) per scalar update.
+        for (uint32_t line : lines) sram.fetch_from_ddr(line, line_kind(p, line));
+        sram.stage_to_local(lines.size(), task_updates);
+        for (uint32_t line : lines) {
+          if (line >= p.a_base) sram.return_dirty_from_local(line);
+        }
+      }
+      sram.flush();
+      results.push_back(SramResult{segment ? "segment-explicit-sram" : "block-explicit-sram",
+                                   capacity, sram.stats(), oversized});
+    }
+  }
+  return results;
+}
 
 uint64_t segment_dependency_count(const Pattern &p) {
   uint64_t count = 0;
@@ -1274,6 +1484,43 @@ void write_outputs_v2(const std::string &output_dir, const Pattern &p,
     }
   }
 
+  // Explicit Segment/Block movement is modeled separately from cache fills.
+  // Loaded lines persist across tasks; later movements replace LRU lines only
+  // when the requested object needs additional capacity.
+  std::vector<uint64_t> sram_capacities;
+  for (const CacheResult &r : all.front().second) sram_capacities.push_back(r.capacity_bytes);
+  const std::vector<SramResult> sram_results = simulate_explicit_sram(p, sram_capacities);
+  const std::string sram_path = output_dir + "/sram_residency_traffic.csv";
+  std::ofstream sram_csv(sram_path);
+  if (!sram_csv) throw std::runtime_error("cannot create " + sram_path);
+  sram_csv << "method,shared_capacity_bytes,local_capacity_required_bytes,pe_count,"
+              "ddr_to_shared_l_lines,ddr_to_shared_u_lines,ddr_to_shared_a_lines,shared_to_ddr_a_lines,"
+              "shared_to_local_lines,local_to_shared_a_lines,local_to_pe_bytes,pe_to_local_bytes,"
+              "shared_replacements,peak_shared_lines,oversized_tasks,ddr_shared_traffic_bytes,"
+              "logical_flops,ddr_shared_bytes_per_flop\n";
+  const uint64_t sram_logical_flops = 2 * p.atomic_updates;
+  for (const SramResult &r : sram_results) {
+    const SramStats &s = r.stats;
+    const uint64_t ddr_to_shared_lines = s.l_ddr_to_shared + s.u_ddr_to_shared + s.a_ddr_to_shared;
+    const uint64_t ddr_traffic_bytes = (ddr_to_shared_lines + s.shared_to_ddr) * kLineBytes;
+    const uint64_t local_to_pe_bytes = s.local_to_pe_records * kRecordBytes;
+    const uint64_t pe_to_local_bytes = s.pe_to_local_records * kRecordBytes;
+    sram_csv << r.method << ',' << r.capacity_bytes << ',' << s.peak_local_lines * kLineBytes << ",1,"
+             << s.l_ddr_to_shared << ',' << s.u_ddr_to_shared << ',' << s.a_ddr_to_shared << ','
+             << s.shared_to_ddr << ',' << s.shared_to_local << ',' << s.local_to_shared << ','
+             << local_to_pe_bytes << ',' << pe_to_local_bytes << ',' << s.replacements << ','
+             << s.peak_lines << ',' << r.oversized_tasks << ',';
+    if (r.oversized_tasks == 0) {
+      sram_csv << ddr_traffic_bytes << ',' << sram_logical_flops << ','
+               << std::setprecision(12) << static_cast<double>(ddr_traffic_bytes) / sram_logical_flops;
+    } else {
+      // The whole-task move cannot be realized at this capacity. Do not present
+      // the partial traffic counters as a complete model result.
+      sram_csv << "NA," << sram_logical_flops << ",NA";
+    }
+    sram_csv << '\n';
+  }
+
   // Require both address-set equality and canonical-event multiset equality.
   // The former catches gross coverage errors; the latter also catches duplicate
   // or substituted scalar updates that happen to touch the same cache lines.
@@ -1342,6 +1589,7 @@ void write_outputs_v2(const std::string &output_dir, const Pattern &p,
          << static_cast<double>(compulsory_bytes) / logical_flops << ",\n"
          << "  \"address_layout\": \"64B-aligned disjoint L-column/U-row/A-column regions; 8B AoS records (FP32 value + int32 index); start-line attribution\",\n"
          << "  \"cache_policy\": \"fully-associative write-back/write-allocate LRU\",\n"
+         << "  \"sram_model\": \"DDR->shared->one PE-local scratchpad->PE; whole-task staging; shared lines persist across tasks with LRU capacity replacement; dirty A lines return local->shared and write back to DDR; local capacity is maximum task footprint\",\n"
          << "  \"unique_address_sets_identical\": " << (addresses_identical ? "true" : "false") << ",\n"
          << "  \"canonical_event_multisets_identical\": " << (events_identical ? "true" : "false") << ",\n"
          << "  \"event_audit\": \"canonical-event bitset per traversal plus three order-independent 64-bit tuple hashes\",\n"

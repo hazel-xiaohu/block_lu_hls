@@ -43,6 +43,7 @@ struct SegmentTask {
 struct Pattern {
   uint32_t n = 0, block_size = 0, segment_height = 0, block_count = 0;
   uint32_t line_bytes = kDefaultLineBytes;
+  uint64_t local_budget_bytes = 0;  // zero preserves the legacy unbounded-local replay
   uint32_t total_lines = 0, target_block_count = 0;
   uint64_t input_records = 0, macs = 0, divisions = 0, events = 0;
   uint64_t operation_tasks = 0, operation_dependencies = 0;
@@ -67,7 +68,7 @@ const std::array<const char *, kAccessKinds> kAccessNames = {
 
 struct CacheStats {
   std::array<uint64_t, kAccessKinds> misses{};
-  uint64_t writebacks = 0;
+  uint64_t writebacks = 0, evictions = 0;
   uint64_t reads() const {
     uint64_t value = 0;
     for (uint64_t item : misses) value += item;
@@ -85,7 +86,15 @@ struct MethodStats {
   double seconds = 0.0;
 };
 
-struct CacheResult { uint64_t capacity_bytes; CacheStats stats; };
+struct HierarchyStats {
+  CacheStats ddr;
+  uint64_t shared_to_local = 0, local_to_shared = 0;
+  uint64_t local_read_records = 0, local_write_records = 0;
+  uint64_t peak_local_lines = 0, split_tasks = 0, staging_tasks = 0;
+  uint64_t input_batches = 0, output_batches = 0;
+  uint64_t local_chunks = 0, local_capacity_flushes = 0, local_split_tasks = 0;
+};
+struct CacheResult { uint64_t capacity_bytes; CacheStats stats; HierarchyStats hierarchy; };
 using SimulationResult = std::pair<MethodStats, std::vector<CacheResult>>;
 
 uint64_t ceil_div(uint64_t a, uint64_t b) { return (a + b - 1) / b; }
@@ -102,7 +111,9 @@ class ExactLru {
       : capacity_(capacity_lines), prev_(total_lines, -1), next_(total_lines, -1), flags_(total_lines, 0) {
     if (capacity_ == 0) throw std::runtime_error("cache capacity must contain at least one line");
   }
-  inline void touch(uint32_t line, AccessKind kind, bool write) {
+  // fetch=false installs a complete line returned by local memory. Its old
+  // DDR contents are unnecessary; eviction still commits a dirty victim.
+  inline void touch(uint32_t line, AccessKind kind, bool write, bool fetch = true) {
     uint8_t &flag = flags_[line];
     if (flag & 1U) {
       if (line != static_cast<uint32_t>(head_)) {
@@ -117,8 +128,9 @@ class ExactLru {
       if (write) flag |= 2U;
       return;
     }
-    ++stats_.misses[static_cast<size_t>(kind)];
+    if (fetch) ++stats_.misses[static_cast<size_t>(kind)];
     if (size_ == capacity_) {
+      ++stats_.evictions;
       uint32_t victim = static_cast<uint32_t>(tail_);
       int32_t new_tail = prev_[victim];
       if (flags_[victim] & 2U) ++stats_.writebacks;
@@ -126,6 +138,7 @@ class ExactLru {
       tail_ = new_tail;
       if (tail_ >= 0) next_[tail_] = -1;
       --size_;
+      if (size_ == 0) head_ = -1;
     }
     flag = static_cast<uint8_t>(1U | (write ? 2U : 0U));
     prev_[line] = -1; next_[line] = head_;
@@ -141,6 +154,10 @@ class ExactLru {
   }
   const CacheStats &stats() const { return stats_; }
   bool contains(uint32_t line) const { return (flags_[line] & 1U) != 0; }
+  void mark_dirty(uint32_t line) {
+    if (!contains(line)) throw std::runtime_error("local return to nonresident shared line");
+    flags_[line] |= 2U;
+  }
 
  private:
   uint32_t capacity_, size_ = 0;
@@ -152,18 +169,103 @@ class ExactLru {
 
 class StreamSimulator {
  public:
-  StreamSimulator(const Pattern &p, const std::vector<uint64_t> &capacities)
-      : pattern_(p), seen_(p.total_lines, 0), event_seen_((p.events + 63) / 64, 0) {
+  StreamSimulator(const Pattern &p, const std::vector<uint64_t> &capacities, bool operation = false)
+      : pattern_(p), seen_(p.total_lines, 0), event_seen_((p.events + 63) / 64, 0),
+        local_flags_(p.total_lines, 0), local_kind_(p.total_lines), operation_(operation) {
     for (uint64_t bytes : capacities) {
       if (bytes % p.line_bytes) throw std::runtime_error("capacity is not cache-line aligned");
       capacities_.push_back(bytes);
+      if (bytes <= p.local_budget_bytes) throw std::runtime_error("total capacity must exceed local budget");
+      shared_capacities_.push_back(bytes - p.local_budget_bytes);
       caches_.emplace_back(p.total_lines, static_cast<uint32_t>(bytes / p.line_bytes));
+      shared_.emplace_back(p.total_lines, static_cast<uint32_t>((bytes - p.local_budget_bytes) / p.line_bytes));
+      hierarchy_.emplace_back();
     }
   }
   inline void access(uint32_t line, AccessKind kind, bool write = false) {
     if (line >= pattern_.total_lines) throw std::runtime_error("line id out of range");
+    task_active_ = true;
     for (auto &cache : caches_) cache.touch(line, kind, write);
+    if (!local_flags_[line]) { local_lines_.push_back(line); local_kind_[line] = kind; }
+    local_flags_[line] |= static_cast<uint8_t>(1U | (write ? 2U : 0U));
+    ++local_reads_;
+    if (write) ++local_writes_;  // all writes here are read-modify-write targets
     seen_[line] |= static_cast<uint8_t>(1U | (write ? 2U : 0U));
+  }
+  void prepare_event(bool division) {
+    if (!operation_) return;
+    if (bundle_events_ == kOperationLanes || (bundle_events_ && division != bundle_division_))
+      end_task();
+    bundle_division_ = division;
+    ++bundle_events_;
+  }
+  void end_task() {
+    flush_local_chunk();
+    if (task_active_) for (auto &h : hierarchy_) {
+      ++h.staging_tasks;
+      if (task_local_split_) ++h.local_split_tasks;
+    }
+    task_active_ = task_local_split_ = false;
+    bundle_events_ = 0;
+  }
+  void prepare_operands(uint32_t a, uint32_t b, uint32_t c = kMissing) {
+    if (!pattern_.local_budget_bytes) return;
+    uint64_t missing = !local_flags_[a];
+    if (b != a && !local_flags_[b]) ++missing;
+    if (c != kMissing && c != a && c != b && !local_flags_[c]) ++missing;
+    if (local_lines_.size() + missing > pattern_.local_budget_bytes / pattern_.line_bytes) {
+      // Finish a consecutive event prefix before starting the next event.
+      // All operands of each MAC/division remain together in one local chunk.
+      flush_local_chunk();
+      task_local_split_ = true;
+      for (auto &h : hierarchy_) ++h.local_capacity_flushes;
+    }
+  }
+  void flush_local_chunk() {
+    if (local_lines_.empty()) return;
+    std::sort(local_lines_.begin(), local_lines_.end());
+    std::vector<uint32_t> dirty_lines;
+    for (uint32_t line : local_lines_) if (local_flags_[line] & 2U) dirty_lines.push_back(line);
+    for (size_t ci = 0; ci < shared_.size(); ++ci) {
+      auto &h = hierarchy_[ci]; auto &shared = shared_[ci];
+      const size_t batch_lines = shared_capacities_[ci] / pattern_.line_bytes;
+      ++h.local_chunks;
+      h.peak_local_lines = std::max<uint64_t>(h.peak_local_lines, local_lines_.size());
+      if (local_lines_.size() > batch_lines) ++h.split_tasks;
+      // Each input batch fits shared; copy it to the task-local scratchpad
+      // before allowing a subsequent batch to replace shared contents.
+      for (size_t begin = 0; begin < local_lines_.size(); begin += batch_lines) {
+        const size_t end = std::min(local_lines_.size(), begin + batch_lines);
+        ++h.input_batches;
+        for (size_t i = begin; i < end; ++i) {
+          uint32_t line = local_lines_[i];
+          if (shared.contains(line)) shared.touch(line, local_kind_[line], false);
+        }
+        for (size_t i = begin; i < end; ++i) {
+          uint32_t line = local_lines_[i];
+          shared.touch(line, local_kind_[line], false);
+        }
+      }
+      h.shared_to_local += local_lines_.size();
+      h.local_read_records += local_reads_; h.local_write_records += local_writes_;
+      // Return full dirty lines after computation. Missing shared copies are
+      // reinstalled without read-for-ownership; local holds all unchanged bytes.
+      for (size_t begin = 0; begin < dirty_lines.size(); begin += batch_lines) {
+        const size_t end = std::min(dirty_lines.size(), begin + batch_lines);
+        ++h.output_batches;
+        for (size_t i = begin; i < end; ++i) {
+          uint32_t line = dirty_lines[i];
+          if (shared.contains(line)) shared.touch(line, local_kind_[line], false);
+        }
+        for (size_t i = begin; i < end; ++i) {
+          uint32_t line = dirty_lines[i];
+          shared.touch(line, local_kind_[line], true, false);
+        }
+      }
+      h.local_to_shared += dirty_lines.size();
+    }
+    for (uint32_t line : local_lines_) local_flags_[line] = 0;
+    local_lines_.clear(); local_reads_ = local_writes_ = 0;
   }
   inline void mark(uint64_t event, uint64_t tuple_hash) {
     if (event >= pattern_.events) throw std::runtime_error("event id out of range");
@@ -181,13 +283,17 @@ class StreamSimulator {
     return hits;
   }
   void finish(MethodStats &method, std::vector<CacheResult> &results) {
+    end_task();
     for (auto &cache : caches_) cache.flush();
+    for (auto &shared : shared_) shared.flush();
     for (uint32_t line = 0; line < seen_.size(); ++line) {
       if (seen_[line] & 1U) { ++method.unique_read_lines; method.read_hash ^= splitmix64(line); }
       if (seen_[line] & 2U) { ++method.unique_write_lines; method.write_hash ^= splitmix64(line); }
     }
-    for (size_t i = 0; i < caches_.size(); ++i)
-      results.push_back(CacheResult{capacities_[i], caches_[i].stats()});
+    for (size_t i = 0; i < caches_.size(); ++i) {
+      hierarchy_[i].ddr = shared_[i].stats();
+      results.push_back(CacheResult{capacities_[i], caches_[i].stats(), hierarchy_[i]});
+    }
     method.unique_events = unique_events_; method.duplicate_events = duplicate_events_;
     method.hash_sum = hash_sum_; method.hash_xor = hash_xor_; method.hash_sum2 = hash_sum2_;
     if (unique_events_ != pattern_.events || duplicate_events_) {
@@ -201,9 +307,18 @@ class StreamSimulator {
  private:
   const Pattern &pattern_;
   std::vector<uint64_t> capacities_;
+  std::vector<uint64_t> shared_capacities_;
   std::vector<ExactLru> caches_;
   std::vector<uint8_t> seen_;
   std::vector<uint64_t> event_seen_;
+  std::vector<ExactLru> shared_;
+  std::vector<HierarchyStats> hierarchy_;
+  std::vector<uint8_t> local_flags_;
+  std::vector<AccessKind> local_kind_;
+  std::vector<uint32_t> local_lines_;
+  bool operation_ = false, bundle_division_ = false;
+  bool task_active_ = false, task_local_split_ = false;
+  uint64_t bundle_events_ = 0, local_reads_ = 0, local_writes_ = 0;
   uint64_t unique_events_ = 0, duplicate_events_ = 0;
   uint64_t hash_sum_ = 0, hash_xor_ = 0, hash_sum2_ = 0;
 };
@@ -445,7 +560,9 @@ inline uint64_t div_hash(uint32_t diagonal, uint32_t target) {
 }
 
 inline void emit_div(const Pattern &p, uint32_t k, uint32_t lpos, StreamSimulator &sim, MethodStats &m) {
+  sim.prepare_event(true);
   const Entry &l = p.lower[k][lpos];
+  sim.prepare_operands(p.diagonal_line[k], l.line);
   sim.mark(p.div_base[k] + lpos, div_hash(p.diagonal_line[k], l.line));
   sim.access(p.diagonal_line[k], AccessKind::Diagonal);
   sim.access(l.line, AccessKind::DivTarget, true);
@@ -453,8 +570,10 @@ inline void emit_div(const Pattern &p, uint32_t k, uint32_t lpos, StreamSimulato
 }
 inline void emit_mac(const Pattern &p, uint32_t k, uint32_t lpos, uint32_t upos,
                      StreamSimulator &sim, MethodStats &m) {
+  sim.prepare_event(false);
   const Entry &l = p.lower[k][lpos]; const Entry &u = p.upper[k][upos];
   uint32_t target = target_line(p, l.index, u.index);
+  sim.prepare_operands(l.line, u.line, target);
   uint64_t event = p.mac_base[k] + static_cast<uint64_t>(lpos) * p.upper[k].size() + upos;
   sim.mark(event, mac_hash(l.line, u.line, target));
   sim.access(l.line, AccessKind::LSource);
@@ -472,7 +591,7 @@ SimulationResult simulate_operation_column_order(const Pattern &p,
                                                  const std::vector<uint64_t> &caps) {
   MethodStats m = base_stats(p, "operation-column-order", p.operation_tasks,
                              p.operation_dependencies);
-  StreamSimulator sim(p, caps); auto start = std::chrono::steady_clock::now();
+  StreamSimulator sim(p, caps, true); auto start = std::chrono::steady_clock::now();
   // Legal scalar left-looking order: finish every k<j update of column j,
   // then divide its strict-lower entries by the completed diagonal U(j,j).
   for (uint32_t j = 0; j < p.n; ++j) {
@@ -492,9 +611,11 @@ void execute_segment_task(const Pattern &p, const SegmentTask &task,
   for (const Contribution &c : task.contributions)
     for (uint32_t li = c.l.begin; li < c.l.end; ++li)
       emit_mac(p, c.k, li, c.u_pos, sim, m);
+  sim.end_task();
   if (task.divisions.end > task.divisions.begin)
     for (uint32_t li = task.divisions.begin; li < task.divisions.end; ++li)
       emit_div(p, task.j, li, sim, m);
+  sim.end_task();
 }
 
 SimulationResult simulate_segment_native(const Pattern &p, const std::vector<uint64_t> &caps) {
@@ -592,8 +713,11 @@ SimulationResult simulate_segment_l_affinity(const Pattern &p, const std::vector
       uint32_t segment = ls[begin].index / p.segment_height, end = begin + 1;
       while (end < ls.size() && ls[end].index / p.segment_height == segment) ++end;
       for (uint32_t li = begin; li < end; ++li) emit_div(p, k, li, sim, m);
-      for (uint32_t ui = 0; ui < p.upper[k].size(); ++ui)
+      sim.end_task();
+      for (uint32_t ui = 0; ui < p.upper[k].size(); ++ui) {
         for (uint32_t li = begin; li < end; ++li) emit_mac(p, k, li, ui, sim, m);
+        sim.end_task();
+      }
       begin = end;
     }
     log_progress(m.method, k, p.n);
@@ -624,6 +748,7 @@ void emit_block_update(const Pattern &p, uint32_t kb, uint32_t ib, uint32_t jb,
   for (const ColumnContribution &column : columns)
     for (uint32_t li = column.lower.begin; li < column.lower.end; ++li)
       emit_mac(p, column.k, li, column.upos, sim, m);
+  sim.end_task();
 }
 
 void emit_getrf(const Pattern &p, uint32_t kb, StreamSimulator &sim, MethodStats &m) {
@@ -641,6 +766,7 @@ void emit_getrf(const Pattern &p, uint32_t kb, StreamSimulator &sim, MethodStats
     Range lr = block_range(p.lower[j], kb, p.block_size);
     for (uint32_t li = lr.begin; li < lr.end; ++li) emit_div(p, j, li, sim, m);
   }
+  sim.end_task();
 }
 
 void emit_gessm(const Pattern &p, uint32_t kb, uint32_t jb,
@@ -657,6 +783,7 @@ void emit_gessm(const Pattern &p, uint32_t kb, uint32_t jb,
         emit_mac(p, ref.k, li, ref.u_pos, sim, m);
     }
   }
+  sim.end_task();
 }
 
 void emit_tstrf(const Pattern &p, uint32_t ib, uint32_t kb,
@@ -675,6 +802,7 @@ void emit_tstrf(const Pattern &p, uint32_t ib, uint32_t kb,
         emit_mac(p, ref.k, ref.l_pos, ui, sim, m);
     }
   }
+  sim.end_task();
 }
 
 SimulationResult simulate_block_left_looking(const Pattern &p,
@@ -803,6 +931,46 @@ void write_outputs(const std::string &dir, const Pattern &p, const std::vector<S
   }
   uint64_t compulsory = (reference.unique_read_lines + reference.unique_write_lines) * p.line_bytes;
   uint64_t flops = 2 * p.macs + p.divisions;
+  std::ofstream hierarchy(dir + "/full_lu_hierarchy_traffic.csv");
+  if (!hierarchy) throw std::runtime_error("cannot create hierarchy traffic report");
+  hierarchy << "method,trajectory,shared_capacity_bytes,transfer_bytes,pe_count,local_capacity_required_bytes,"
+               "staging_tasks,split_tasks,status,ddr_to_shared_bytes,shared_to_ddr_bytes,"
+               "ddr_shared_traffic_bytes,shared_to_local_bytes,local_to_shared_bytes,"
+               "local_to_pe_bytes,pe_to_local_bytes,logical_flops,ddr_shared_bytes_per_flop,"
+               "input_batches,output_batches,shared_evictions,ddr_reload_bytes,"
+               "total_capacity_bytes,cache_capacity_bytes,local_budget_bytes,local_chunks,"
+               "local_capacity_flushes,local_split_tasks\n";
+  const std::map<std::string, std::string> hierarchy_methods = {
+      {"operation-column-order", "OC"}, {"segment-native", "SN"},
+      {"segment-l-affinity", "SL"}, {"block-kij-jki-inner", "BRJ"}};
+  for (const auto &result : all) {
+    auto alias = hierarchy_methods.find(result.first.method);
+    if (alias == hierarchy_methods.end()) continue;
+    for (const CacheResult &r : result.second) {
+      const auto &h = r.hierarchy;
+      if (p.local_budget_bytes && h.peak_local_lines * p.line_bytes > p.local_budget_bytes)
+        throw std::runtime_error("local peak exceeds the fixed budget");
+      hierarchy << alias->second << ',' << result.first.method << ',' << r.capacity_bytes - p.local_budget_bytes << ','
+                << p.line_bytes << ",1," << h.peak_local_lines * p.line_bytes << ','
+                << h.staging_tasks << ',' << h.split_tasks << ',';
+      if (h.local_read_records != 3 * p.macs + 2 * p.divisions ||
+          h.local_write_records != p.macs + p.divisions)
+        throw std::runtime_error("hierarchy PE access coverage differs from LU events");
+      uint64_t reads = h.ddr.reads() * p.line_bytes, writes = h.ddr.writebacks * p.line_bytes;
+      if (h.ddr.reads() < result.first.unique_read_lines)
+        throw std::runtime_error("DDR input traffic is below compulsory reads");
+      hierarchy << "ok," << reads << ',' << writes << ',' << reads + writes << ','
+                << h.shared_to_local * p.line_bytes << ',' << h.local_to_shared * p.line_bytes << ','
+                << h.local_read_records * kRecordBytes << ',' << h.local_write_records * kRecordBytes << ','
+                << flops << ',' << std::setprecision(12)
+                << (flops ? static_cast<double>(reads + writes) / flops : 0.0) << ','
+                << h.input_batches << ',' << h.output_batches << ',' << h.ddr.evictions << ','
+                << reads - result.first.unique_read_lines * p.line_bytes << ','
+                << (p.local_budget_bytes ? r.capacity_bytes : 0) << ',' << r.capacity_bytes << ','
+                << p.local_budget_bytes << ',' << h.local_chunks << ',' << h.local_capacity_flushes << ','
+                << h.local_split_tasks << '\n';
+    }
+  }
   std::ofstream traffic(dir + "/full_lu_inplace_cache_traffic.csv");
   traffic << "method,capacity_bytes,cache_line_bytes,tasks,dependencies,metadata_bytes,macs,divisions,logical_flops";
   for (const char *name : kAccessNames) traffic << ',' << name << "_misses";
@@ -854,6 +1022,13 @@ void write_outputs(const std::string &dir, const Pattern &p, const std::vector<S
          << "  \"compulsory_bytes\": " << compulsory << ",\n"
          << "  \"event_multisets_identical\": true,\n"
          << "  \"address_sets_identical\": true,\n"
+         << "  \"hierarchy_schema\": \"" << (p.local_budget_bytes ? "full-lu-fixed-total-v3" : "full-lu-batched-shared-v2") << "\",\n"
+         << "  \"local_budget_bytes\": " << p.local_budget_bytes << ",\n"
+         << "  \"fixed_total_capacity\": " << (p.local_budget_bytes ? "true" : "false") << ",\n"
+         << "  \"hierarchy\": \"DDR <-> shared <-> local <-> PE; shared LRU retained across batches/tasks; one active PE; positive local budget is subtracted from total capacity while cache receives the entire total; zero local budget means unbounded legacy local; data capacities exclude tags/control metadata\",\n"
+         << "  \"hierarchy_local_policy\": \"greedy consecutive whole-event chunks within the local budget; flush dirty local lines and release local at chunk/task completion; preserve original arithmetic order; no extra double buffer\",\n"
+         << "  \"hierarchy_batch_policy\": \"ascending distinct chunk input lines in batches bounded by shared capacity; compute chunk; return ascending full dirty lines without DDR read-allocate; final shared dirty flush\",\n"
+         << "  \"hierarchy_staging\": \"OC: consecutive same-kind events in bundles of at most 16; SN: target segment updates then separate divisions; SL: pivot/row-segment divisions then each U contribution; BRJ: GETRF/GESSM/TSTRF/SSSSM kernel tasks\",\n"
          << "  \"methods\": [";
   for (size_t index = 0; index < all.size(); ++index) {
     if (index) report << ", ";
@@ -872,10 +1047,10 @@ void write_outputs(const std::string &dir, const Pattern &p, const std::vector<S
 
 int main(int argc, char **argv) {
   try {
-    if (argc < 6 || argc > 8) {
+    if (argc < 6 || argc > 9) {
       std::cerr << "usage: " << argv[0]
                 << " MATRIX BLOCK_SIZE SEGMENT_HEIGHT CACHE_SIZES OUTPUT_DIR"
-                << " [CACHE_LINE_BYTES=64] [METHODS=all]\n";
+                << " [CACHE_LINE_BYTES=64] [METHODS=all] [LOCAL_BYTES=0; positive means capacities are total budgets]\n";
       return 2;
     }
     std::string matrix = argv[1], output = argv[5];
@@ -886,8 +1061,19 @@ int main(int argc, char **argv) {
       throw std::runtime_error("cache line must be a power of two and a multiple of the 8-byte record");
     std::set<std::string> selected = parse_methods(argc >= 8 ? argv[7] : "all");
     auto capacities = parse_capacities(argv[4]);
+    uint64_t local_budget = 0;
+    if (argc >= 9 && std::string(argv[8]) != "0") {
+      auto local_sizes = parse_capacities(argv[8]);
+      if (local_sizes.size() != 1) throw std::runtime_error("specify one local budget for all methods");
+      local_budget = local_sizes.front();
+      if (local_budget % line_bytes || local_budget < 3ULL * line_bytes)
+        throw std::runtime_error("local budget must be line-aligned and hold at least three lines");
+      for (uint64_t total : capacities)
+        if (total <= local_budget) throw std::runtime_error("total capacity must exceed local budget");
+    }
     auto build_start = std::chrono::steady_clock::now();
     Pattern p = build_pattern(matrix, block_size, segment_height, line_bytes);
+    p.local_budget_bytes = local_budget;
     std::cerr << "PB_FULL_LU_INPLACE_BUILD n=" << p.n << " records=" << p.input_records
               << " lines=" << p.total_lines << " line_bytes=" << p.line_bytes
               << " macs=" << p.macs << " divisions=" << p.divisions

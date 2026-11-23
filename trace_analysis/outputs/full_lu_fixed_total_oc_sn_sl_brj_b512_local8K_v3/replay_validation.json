@@ -1,0 +1,26 @@
+{
+  "status": "pass",
+  "hierarchy_schema": "full-lu-fixed-total-v3",
+  "rows": 36,
+  "methods": [
+    "OC",
+    "SN",
+    "SL",
+    "BRJ"
+  ],
+  "total_capacities_bytes": [
+    32768,
+    65536,
+    131072,
+    262144,
+    524288,
+    1048576,
+    2097152,
+    4194304,
+    16777216
+  ],
+  "local_budget_bytes": 8192,
+  "events_per_method": 1274283154,
+  "cache_and_event_baseline_identical": true,
+  "baseline": "trace_analysis/outputs/full_lu_hierarchy_oc_sn_sl_brj_b512_batched_v2"
+}

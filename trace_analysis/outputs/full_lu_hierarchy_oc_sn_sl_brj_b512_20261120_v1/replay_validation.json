@@ -1,0 +1,55 @@
+{
+  "status": "PASS",
+  "scope": "complete strict LU",
+  "events_per_method": 1274283154,
+  "methods": [
+    "OC",
+    "SN",
+    "SL",
+    "BRJ"
+  ],
+  "cache_baseline": "full_lu_inplace_b512_eight_traces_v4",
+  "cache_rows_unchanged": 8,
+  "results": [
+    {
+      "method": "OC",
+      "shared_mib": 4.0,
+      "total_mib": 3375.4268188476562
+    },
+    {
+      "method": "OC",
+      "shared_mib": 16.0,
+      "total_mib": 97.876953125
+    },
+    {
+      "method": "SN",
+      "shared_mib": 4.0,
+      "total_mib": 2073.0626220703125
+    },
+    {
+      "method": "SN",
+      "shared_mib": 16.0,
+      "total_mib": 97.76275634765625
+    },
+    {
+      "method": "SL",
+      "shared_mib": 4.0,
+      "total_mib": 186.420654296875
+    },
+    {
+      "method": "SL",
+      "shared_mib": 16.0,
+      "total_mib": 91.90106201171875
+    },
+    {
+      "method": "BRJ",
+      "shared_mib": 4.0,
+      "total_mib": 152.31854248046875
+    },
+    {
+      "method": "BRJ",
+      "shared_mib": 16.0,
+      "total_mib": 92.83905029296875
+    }
+  ]
+}

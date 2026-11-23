@@ -1,0 +1,33 @@
+{
+  "status": "pass",
+  "hierarchy_schema": "full-lu-fixed-total-v3",
+  "rows": 40,
+  "methods": [
+    "OC",
+    "SN",
+    "SL",
+    "BRJ"
+  ],
+  "total_capacities_bytes": [
+    32768,
+    65536,
+    131072,
+    262144,
+    524288,
+    1048576,
+    2097152,
+    4194304,
+    8388608,
+    16777216
+  ],
+  "local_budget_bytes": 16384,
+  "events_per_method": 1274283154,
+  "cache_and_event_baseline_identical": true,
+  "baseline": [
+    "/home/huz/project/block_lu_hls/trace_analysis/outputs/full_lu_fixed_total_oc_sn_sl_brj_b512_local8K_v3",
+    "/home/huz/project/block_lu_hls/trace_analysis/outputs/full_lu_inplace_b512_eight_traces_v4"
+  ],
+  "baseline_cache_rows_checked": 40,
+  "requested_capacity_doubling_scan": true,
+  "requested_local_budget_bytes": 16384
+}

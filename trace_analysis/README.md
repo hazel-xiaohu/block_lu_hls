@@ -128,6 +128,23 @@ The implementation streams all accesses in C++ without writing the roughly
 - `cache_pilot_report.json`: frozen scope, layout, traversal and cache policy;
 - `run.log`: progress and elapsed time.
 
+The same run also writes `sram_residency_traffic.csv` with a three-level
+`DDR -> shared memory -> PE-local memory -> PE` estimate. Each complete
+Segment/Block task is staged from shared memory into one PE-local scratchpad;
+its footprint sets the reported minimum local-memory capacity. Shared-memory
+lines persist across tasks, and a later move replaces LRU lines only when the
+shared memory is full. Dirty A lines return from local to shared memory and
+write back to DDR on replacement or final flush. The table reports each
+transfer level separately, while `ddr_shared_traffic_bytes` counts only
+DDR<->shared traffic (64-byte line fills/writebacks). The simulator exposes an
+explicit per-line `release()` operation; the current replay keeps lines until
+capacity replacement or final flush. A task larger than shared memory cannot
+be moved atomically: `oversized_tasks` reports this and DDR traffic fields are
+`NA` for that row. Use a capacity that holds every task for a complete result.
+This is a one-active-PE traffic estimate: local memory is sized to the largest
+task footprint, not constrained to a board-specific capacity. DMA setup,
+descriptor cost, PE parallelism, and shared-memory bank conflicts are excluded.
+
 The model intentionally excludes column-pointer traffic and DMA descriptor
 traffic.  Each 8-byte record fits wholly in one 64-byte cache line; its line is
 determined by the record start address.  This convention is frozen in
@@ -181,6 +198,89 @@ and Block trajectories over 32 KiB--32 MiB.  See
 
 ## Complete-LU in-place L/U traffic model
 
+For the `DDR <-> shared <-> local <-> PE` hierarchy comparison, use the fixed
+four-trajectory runner:
+
+```bash
+bash trace_analysis/run_full_lu_hierarchy.sh \
+  trace_analysis/input/Zd_Jac3_db_after_symbolic.mtx 512 \
+  32K,64K,128K,256K,512K,1M,2M,4M,8M,16M \
+  trace_analysis/outputs/full_lu_fixed_total_b512_local16K 64 16K
+```
+
+It emits `full_lu_hierarchy_traffic.csv` alongside the original cache and event
+audit reports. The default **total on-chip data-capacity** scan is
+32/64/128/256/512 KiB and 1/2/4/8/16 MiB (`K` and `M` denote binary byte
+capacities). For each total T, the cache receives T bytes; the hierarchy receives
+T minus 16 KiB of shared memory and 16 KiB of local memory. The optional sixth
+runner argument changes the common local budget for all four methods. Methods are OC
+(`operation-column-order`), SN (`segment-native`),
+SL (`segment-l-affinity`), and BRJ (`block-kij-jki-inner`). Their arithmetic
+orders and canonical in-place CSC addresses come directly from the existing
+complete-LU simulator, including all MACs and divisions. This is the primary
+four-method hierarchy comparison; `sram_residency_traffic.csv` above belongs
+to the earlier SSSSM-only pilot and is a different workload.
+
+Staging groups are consecutive same-kind bundles of at most 16 scalar events
+for OC; target-segment updates and separate segment divisions for SN;
+pivot/row-segment divisions and each U contribution for SL; and complete
+GETRF/GESSM/TSTRF/SSSSM kernel tasks for BRJ. `staging_tasks` reports actual
+nonempty movement groups, separately from the frozen metadata task counts.
+Each group is split into greedy consecutive event chunks whose distinct lines
+fit the common local budget. All operands of a MAC or division must fit together;
+the budget must therefore hold at least three transfer lines. Before the next
+event would exceed the budget, the current chunk completes, returns its dirty
+lines, and releases local storage. Local is also released at task completion.
+Arithmetic order is unchanged. Each chunk's distinct lines enter local once, in ascending-address
+batches no larger than shared capacity. A batch is copied to local before
+subsequent batches can replace shared contents. Computation then uses the
+chunk-local copies; its full dirty lines return to shared in capacity-bounded
+batches. A dirty return whose shared copy was evicted installs the full line
+without reading obsolete DDR contents. Shared contents persist across batches
+and groups. Existing members of an incoming batch are protected before LRU
+replacement admits missing lines. Final shared dirty lines are committed to DDR.
+
+`ddr_to_shared_bytes`, `shared_to_ddr_bytes`, and their sum
+`ddr_shared_traffic_bytes` measure only the external boundary. Local/PE
+accounting uses three reads and one write per MAC, two reads and one write per
+division, with the existing 8-byte record convention. The replay assumes one
+active PE, no extra double buffer, and enforces
+`shared_capacity_bytes + local_budget_bytes == total_capacity_bytes == cache_capacity_bytes`.
+`local_capacity_required_bytes` is the actual peak and cannot exceed the budget.
+`local_chunks`, `local_capacity_flushes`, and `local_split_tasks` report local
+chunking; `split_tasks` counts chunks requiring multiple shared input batches.
+`input_batches` and `output_batches` report shared transfers;
+`shared_evictions` counts replacements and `ddr_reload_bytes` counts input
+bytes beyond compulsory first loads. Repeated lines across local chunks incur
+shared/local transfers and DDR traffic when no longer resident in shared.
+The report identifies the fixed-total policy as `full-lu-fixed-total-v3`.
+Passing local budget `0` explicitly restores the legacy unbounded-local
+`full-lu-batched-shared-v2` model, where the capacity list describes shared
+alone. These legacy results are not equal-total-capacity comparisons and must
+not be combined with v3 or the earlier whole-group `NA` results.
+Metadata, DMA
+descriptors, concurrency, and bank conflicts are excluded from these totals.
+
+Build the simulator and run `python3 trace_analysis/tests/test_full_lu_hierarchy.py`
+for the closed-form dense 4x4/8x8 coverage, transfer accounting, fixed-budget
+splitting, and capacity-conservation checks. This deterministic chunking policy
+is not an optimized tiling search.
+
+After a fixed-total run, generate the matched comparison and validate capacity,
+event, and byte accounting with:
+
+```bash
+python3 trace_analysis/summarize_full_lu_fixed_total.py \
+  trace_analysis/outputs/full_lu_fixed_total_b512_local16K
+```
+
+The optional `--baseline PREVIOUS_OUTPUT` additionally requires byte-identical
+cache CSV rows and identical event audits (excluding elapsed time). Outputs are
+`fixed_total_comparison.csv` and `replay_validation.json`. Reserved local bytes
+are not reassigned to shared when a method uses less than its budget. Capacity
+equality concerns data storage; cache tags and hierarchy control storage are
+not modeled.
+
 The separate complete-LU traffic simulator now models the factor union in
 canonical CSC storage and updates L/U/diagonal records in place.  It covers all
 strict multiply-subtracts and strict-L divisions and rejects an input that is
@@ -197,7 +297,10 @@ bash run_full_lu_inplace_pilot.sh \
 ```
 
 The optional fifth and sixth arguments select the cache-line size in bytes and
-a comma-separated trajectory subset.  Defaults remain `64 all`.  The frozen
+a comma-separated trajectory subset. Defaults remain `64 all`. Its optional
+seventh argument selects the common local budget (default `0` for compatibility);
+a positive value interprets the capacity list as total on-chip data budgets.
+The frozen
 32-B line experiment uses the original ten capacity points and only
 OC/SN/SL/BRJ:
 

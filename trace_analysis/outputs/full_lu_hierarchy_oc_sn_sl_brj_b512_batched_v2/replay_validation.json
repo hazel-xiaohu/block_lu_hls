@@ -1,0 +1,73 @@
+{
+  "status": "PASS",
+  "hierarchy_schema": "full-lu-batched-shared-v2",
+  "events_per_method": 1274283154,
+  "valid_hierarchy_rows": 36,
+  "cache_baseline_rows_unchanged": 36,
+  "split_rows": 14,
+  "comparison": [
+    {
+      "shared_capacity_bytes": 32768,
+      "OC_MiB": 9955.381286621094,
+      "SN_MiB": 10319.978759765625,
+      "SL_MiB": 23771.335815429688,
+      "BRJ_MiB": 324.87664794921875
+    },
+    {
+      "shared_capacity_bytes": 65536,
+      "OC_MiB": 9939.104553222656,
+      "SN_MiB": 10274.051086425781,
+      "SL_MiB": 23730.245971679688,
+      "BRJ_MiB": 323.98828125
+    },
+    {
+      "shared_capacity_bytes": 131072,
+      "OC_MiB": 9905.795104980469,
+      "SN_MiB": 10162.591674804688,
+      "SL_MiB": 23615.779052734375,
+      "BRJ_MiB": 321.90301513671875
+    },
+    {
+      "shared_capacity_bytes": 262144,
+      "OC_MiB": 9784.180541992188,
+      "SN_MiB": 9872.166076660156,
+      "SL_MiB": 23152.654846191406,
+      "BRJ_MiB": 314.59234619140625
+    },
+    {
+      "shared_capacity_bytes": 524288,
+      "OC_MiB": 9299.487426757812,
+      "SN_MiB": 9259.222106933594,
+      "SL_MiB": 22041.916564941406,
+      "BRJ_MiB": 295.462890625
+    },
+    {
+      "shared_capacity_bytes": 1048576,
+      "OC_MiB": 8422.730834960938,
+      "SN_MiB": 8061.484313964844,
+      "SL_MiB": 19728.128051757812,
+      "BRJ_MiB": 263.35699462890625
+    },
+    {
+      "shared_capacity_bytes": 2097152,
+      "OC_MiB": 6847.276550292969,
+      "SN_MiB": 6160.579345703125,
+      "SL_MiB": 11495.196411132812,
+      "BRJ_MiB": 222.44403076171875
+    },
+    {
+      "shared_capacity_bytes": 4194304,
+      "OC_MiB": 3375.4268188476562,
+      "SN_MiB": 2073.0626220703125,
+      "SL_MiB": 186.420654296875,
+      "BRJ_MiB": 150.7056884765625
+    },
+    {
+      "shared_capacity_bytes": 16777216,
+      "OC_MiB": 97.876953125,
+      "SN_MiB": 97.76275634765625,
+      "SL_MiB": 91.90106201171875,
+      "BRJ_MiB": 92.74700927734375
+    }
+  ]
+}

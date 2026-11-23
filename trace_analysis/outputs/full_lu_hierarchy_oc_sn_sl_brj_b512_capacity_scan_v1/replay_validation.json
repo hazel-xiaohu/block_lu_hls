@@ -1,0 +1,137 @@
+{
+  "status": "PASS",
+  "sources": [
+    "/home/huz/project/block_lu_hls/trace_analysis/outputs/full_lu_hierarchy_oc_sn_sl_brj_b512_20261120_v1",
+    "/home/huz/project/block_lu_hls/trace_analysis/outputs/full_lu_hierarchy_oc_sn_sl_brj_b512_small_capacity_v1"
+  ],
+  "scope": "complete strict LU: all i>k,j>k MACs plus strict-L divisions",
+  "methods": [
+    "OC",
+    "SN",
+    "SL",
+    "BRJ"
+  ],
+  "capacities_bytes": [
+    32768,
+    65536,
+    131072,
+    262144,
+    524288,
+    1048576,
+    2097152,
+    4194304,
+    16777216
+  ],
+  "event_count": 1274283154,
+  "cache_baseline_rows_unchanged": 32,
+  "valid_rows": 22,
+  "oversized_rows": 14,
+  "comparison": [
+    {
+      "shared_capacity_bytes": 32768,
+      "OC_MiB": 9955.381286621094,
+      "OC_oversized_tasks": 0,
+      "SN_MiB": "NA",
+      "SN_oversized_tasks": 25658,
+      "SL_MiB": 23771.335815429688,
+      "SL_oversized_tasks": 0,
+      "BRJ_MiB": "NA",
+      "BRJ_oversized_tasks": 469
+    },
+    {
+      "shared_capacity_bytes": 65536,
+      "OC_MiB": 9939.104553222656,
+      "OC_oversized_tasks": 0,
+      "SN_MiB": "NA",
+      "SN_oversized_tasks": 22606,
+      "SL_MiB": 23730.245971679688,
+      "SL_oversized_tasks": 0,
+      "BRJ_MiB": "NA",
+      "BRJ_oversized_tasks": 409
+    },
+    {
+      "shared_capacity_bytes": 131072,
+      "OC_MiB": 9905.795104980469,
+      "OC_oversized_tasks": 0,
+      "SN_MiB": "NA",
+      "SN_oversized_tasks": 16827,
+      "SL_MiB": 23615.779052734375,
+      "SL_oversized_tasks": 0,
+      "BRJ_MiB": "NA",
+      "BRJ_oversized_tasks": 355
+    },
+    {
+      "shared_capacity_bytes": 262144,
+      "OC_MiB": 9784.180541992188,
+      "OC_oversized_tasks": 0,
+      "SN_MiB": "NA",
+      "SN_oversized_tasks": 11509,
+      "SL_MiB": 23152.654846191406,
+      "SL_oversized_tasks": 0,
+      "BRJ_MiB": "NA",
+      "BRJ_oversized_tasks": 277
+    },
+    {
+      "shared_capacity_bytes": 524288,
+      "OC_MiB": 9299.487426757812,
+      "OC_oversized_tasks": 0,
+      "SN_MiB": "NA",
+      "SN_oversized_tasks": 6192,
+      "SL_MiB": 22041.916564941406,
+      "SL_oversized_tasks": 0,
+      "BRJ_MiB": "NA",
+      "BRJ_oversized_tasks": 164
+    },
+    {
+      "shared_capacity_bytes": 1048576,
+      "OC_MiB": 8422.730834960938,
+      "OC_oversized_tasks": 0,
+      "SN_MiB": "NA",
+      "SN_oversized_tasks": 2413,
+      "SL_MiB": 19728.128051757812,
+      "SL_oversized_tasks": 0,
+      "BRJ_MiB": "NA",
+      "BRJ_oversized_tasks": 52
+    },
+    {
+      "shared_capacity_bytes": 2097152,
+      "OC_MiB": 6847.276550292969,
+      "OC_oversized_tasks": 0,
+      "SN_MiB": "NA",
+      "SN_oversized_tasks": 452,
+      "SL_MiB": 11495.196411132812,
+      "SL_oversized_tasks": 0,
+      "BRJ_MiB": "NA",
+      "BRJ_oversized_tasks": 6
+    },
+    {
+      "shared_capacity_bytes": 4194304,
+      "OC_MiB": 3375.4268188476562,
+      "OC_oversized_tasks": 0,
+      "SN_MiB": 2073.0626220703125,
+      "SN_oversized_tasks": 0,
+      "SL_MiB": 186.420654296875,
+      "SL_oversized_tasks": 0,
+      "BRJ_MiB": 152.31854248046875,
+      "BRJ_oversized_tasks": 0
+    },
+    {
+      "shared_capacity_bytes": 16777216,
+      "OC_MiB": 97.876953125,
+      "OC_oversized_tasks": 0,
+      "SN_MiB": 97.76275634765625,
+      "SN_oversized_tasks": 0,
+      "SL_MiB": 91.90106201171875,
+      "SL_oversized_tasks": 0,
+      "BRJ_MiB": 92.83905029296875,
+      "BRJ_oversized_tasks": 0
+    }
+  ],
+  "execution_note": {
+    "full_matrix_simulator": "PASS; all outputs generated and independently validated",
+    "original_wrapper_exit": 2,
+    "wrapper_error": "unexpected EOF after simulator PASS; wrapper was edited while running",
+    "current_wrapper_syntax": "PASS",
+    "seven_capacity_synthetic_wrapper_exit": 0
+  }
+}

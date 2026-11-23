@@ -1,0 +1,41 @@
+{
+  "status": "PASS",
+  "scope": "SSSSM/block-trailing",
+  "atomic_updates": 701781110,
+  "cache_event_audit_methods": 10,
+  "hierarchy_accounting_rows": 4,
+  "results": [
+    {
+      "method": "segment-explicit-sram",
+      "shared_mib": 4.0,
+      "ddr_to_shared_mib": 1055.1954345703125,
+      "shared_to_ddr_mib": 27.02166748046875,
+      "total_mib": 1082.2171020507812,
+      "local_required_mib": 3.1329345703125
+    },
+    {
+      "method": "block-explicit-sram",
+      "shared_mib": 4.0,
+      "ddr_to_shared_mib": 86.3966064453125,
+      "shared_to_ddr_mib": 27.81561279296875,
+      "total_mib": 114.21221923828125,
+      "local_required_mib": 2.67315673828125
+    },
+    {
+      "method": "segment-explicit-sram",
+      "shared_mib": 16.0,
+      "ddr_to_shared_mib": 63.630126953125,
+      "shared_to_ddr_mib": 27.02166748046875,
+      "total_mib": 90.65179443359375,
+      "local_required_mib": 3.1329345703125
+    },
+    {
+      "method": "block-explicit-sram",
+      "shared_mib": 16.0,
+      "ddr_to_shared_mib": 64.87518310546875,
+      "shared_to_ddr_mib": 27.25701904296875,
+      "total_mib": 92.1322021484375,
+      "local_required_mib": 2.67315673828125
+    }
+  ]
+}
