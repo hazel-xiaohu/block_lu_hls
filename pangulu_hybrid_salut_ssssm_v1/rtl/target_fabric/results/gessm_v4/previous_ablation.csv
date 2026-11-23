@@ -1,0 +1,4 @@
+variant,run,gessm_cycles,dag_cycles,median,compute_critical_path,k_checks,incremental_gessm_saved,incremental_dag_saved,checked_edges,checked_words
+empty_only,/output/pangulu_hybrid_salut_ssssm_v1/artifacts/target_fabric/gessm_v0_510.oorLGorX,133084,328903,882.0,194583,4240,0,0,922,18120
+unit,/output/pangulu_hybrid_salut_ssssm_v1/artifacts/target_fabric/gessm_v1_510.JlHNsAHi,122899,327583,833.0,193162,4240,10185,1320,922,18120
+unit_active,/output/pangulu_hybrid_salut_ssssm_v1/artifacts/target_fabric/gessm_v2_510.bnJWzkD3,74546,312904,510.0,177279,1458,48353,14679,922,18120

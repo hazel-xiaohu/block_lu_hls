@@ -1,0 +1,8 @@
+parent,child,instances
+pb_gessm_packed_policy,pb_gessm4_prefetch_compute_packed,1
+pb_gessm4_prefetch_compute_packed,pb_gessm4_apply_packed_direct,1
+pb_gessm_packed_policy,pb_gessm_nonunit_divide,1
+pb_gessm4_apply_packed_direct,pb_lane0_mul,1
+pb_gessm4_apply_packed_direct,pb_lane1_mul,1
+pb_gessm4_apply_packed_direct,pb_lane2_mul,1
+pb_gessm4_apply_packed_direct,pb_lane3_mul,1

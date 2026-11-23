@@ -16,6 +16,24 @@
 #define PB_HLS_MAX_N 4096U
 #endif
 
+/* Per-kernel storage switches make RTL regressions bisectable.  Preserve the
+ * original umbrella switch so existing scripts keep enabling all four
+ * kernels, while diagnostic builds can enable exactly one mapping. */
+#if defined(PB_HLS_DELTA_URAM)
+#ifndef PB_HLS_GESSM_DELTA_URAM
+#define PB_HLS_GESSM_DELTA_URAM
+#endif
+#ifndef PB_HLS_GETRF_DELTA_URAM
+#define PB_HLS_GETRF_DELTA_URAM
+#endif
+#ifndef PB_HLS_TSTRF_DELTA_URAM
+#define PB_HLS_TSTRF_DELTA_URAM
+#endif
+#ifndef PB_HLS_SSSSM_DELTA_URAM
+#define PB_HLS_SSSSM_DELTA_URAM
+#endif
+#endif
+
 /* Explicit two-lane implementation.  The canonical source remains scalar.
  * The two lanes compute their products concurrently.  Updates are written to
  * separate parity banks when possible; same-bank pairs are committed in a
@@ -949,10 +967,20 @@ extern "C" void pb_gessm_csc_tv_factor4_packed(
     pb_hls_f32 delta3[PB_HLS_MAX_N];
 #pragma HLS BIND_STORAGE variable=work_even type=ram_2p impl=bram
 #pragma HLS BIND_STORAGE variable=work_odd type=ram_2p impl=bram
+#if defined(PB_HLS_GESSM_DELTA_URAM)
+    /* The four private delta banks are deep, independent accumulators.  They
+     * are a much better URAM fit than the shallow control FIFOs and moving
+     * them here removes eight BRAM18s from every physical LU worker. */
+#pragma HLS BIND_STORAGE variable=delta0 type=ram_2p impl=uram latency=2
+#pragma HLS BIND_STORAGE variable=delta1 type=ram_2p impl=uram latency=2
+#pragma HLS BIND_STORAGE variable=delta2 type=ram_2p impl=uram latency=2
+#pragma HLS BIND_STORAGE variable=delta3 type=ram_2p impl=uram latency=2
+#else
 #pragma HLS BIND_STORAGE variable=delta0 type=ram_2p impl=bram
 #pragma HLS BIND_STORAGE variable=delta1 type=ram_2p impl=bram
 #pragma HLS BIND_STORAGE variable=delta2 type=ram_2p impl=bram
 #pragma HLS BIND_STORAGE variable=delta3 type=ram_2p impl=bram
+#endif
 
     status = PB_HLS_OK;
     if (a_rows == 0U || a_cols == 0U ||
@@ -1015,6 +1043,10 @@ extern "C" void pb_gessm_csc_tv_factor4_packed_all(
     const pb_hls_lword *l_lane2, const pb_hls_lword *l_lane3,
     pb_hls_u32 a_rows, pb_hls_u32 a_cols, pb_hls_u32 &status)
 {
+#if defined(PB_ROLL_WORKER_SAFE_ABI)
+#pragma HLS INLINE
+#endif
+#if !defined(PB_ROLL_WORKER_SAFE_ABI)
 #pragma HLS INTERFACE m_axi port=a_ptr offset=slave bundle=gessm4a_meta depth=4097
 #pragma HLS INTERFACE m_axi port=a_pack_ptr offset=slave bundle=gessm4a_meta depth=4097
 #pragma HLS INTERFACE m_axi port=a_lane0 offset=slave bundle=gessm4a_l0 depth=65536
@@ -1043,20 +1075,89 @@ extern "C" void pb_gessm_csc_tv_factor4_packed_all(
 #pragma HLS INTERFACE s_axilite port=a_cols bundle=control
 #pragma HLS INTERFACE s_axilite port=status bundle=control
 #pragma HLS INTERFACE s_axilite port=return bundle=control
+#endif
+    pb_gessm_packed_policy(a_ptr,a_pack_ptr,a_lane0,a_lane1,a_lane2,a_lane3,
+        l_ptr,l_pack_ptr,l_lane0,l_lane1,l_lane2,l_lane3,a_rows,a_cols,status,false);
+}
+
+#if PB_GESSM_VARIANT >= 1 && !defined(PB_GESSM_PREDICATED_DIV)
+// A mux after an inlined fdiv still waits for the quotient in Vitis HLS 2022.2.
+// Keep the generic divider behind a conditionally started subprocess.
+static void pb_gessm_nonunit_divide(pb_hls_f32 rhs,pb_hls_f32 diag,pb_hls_f32 &out){
+#pragma HLS INLINE off
+    out=rhs/diag;
+}
+#endif
+
+#if PB_GESSM_VARIANT >= 4
+// Inline the pivot controls into both address loops, but not the four-lane
+// panel processor or general divider. These are shared, exclusive call sites.
+static bool pb_gessm_pivot(pb_hls_u32 k, const pb_hls_u32 *l_ptr,
+    const pb_hls_u32 *l_pack_ptr, const pb_hls_lword *l_lane0,
+    const pb_hls_lword *l_lane1, const pb_hls_lword *l_lane2, const pb_hls_lword *l_lane3,
+    pb_hls_f32 *work_even, pb_hls_f32 *work_odd, pb_hls_f32 *delta0,
+    pb_hls_f32 *delta1, pb_hls_f32 *delta2, pb_hls_f32 *delta3)
+{
+#pragma HLS INLINE
+    const pb_hls_f32 rhs = pb_private_get4(work_even, work_odd, delta0, delta1, delta2, delta3, k);
+    if (pb_hls_small(rhs)) return true;
+    const pb_hls_u32 nnz = l_ptr[k+1U] - l_ptr[k], wb = l_pack_ptr[k];
+    const pb_hls_u32 wc = l_pack_ptr[k+1U] - wb;
+    if (!nnz || !wc || pb_lword_row(l_lane0[wb]) != k || pb_hls_small(pb_lword_value(l_lane0[wb])))
+        return false;
+    const pb_hls_f32 diag=pb_lword_value(l_lane0[wb]);
+#if PB_GESSM_VARIANT >= 1 && !defined(PB_GESSM_PREDICATED_DIV)
+    pb_hls_f32 x=rhs;
+    if(diag!=1.0f)pb_gessm_nonunit_divide(rhs,diag,x);
+#elif PB_GESSM_VARIANT >= 1
+    const pb_hls_f32 x=diag==1.0f ? rhs : rhs/diag;
+#else
+    const pb_hls_f32 x=rhs/diag;
+#endif
+    pb_private_set_base4(work_even, work_odd, delta0, delta1, delta2, delta3, k, x);
+    if (!pb_hls_small(x) && nnz>1U)
+        pb_gessm4_prefetch_compute_packed(l_lane0,l_lane1,l_lane2,l_lane3,wb,wc,nnz,x,
+                                          delta0,delta1,delta2,delta3);
+    return true;
+}
+#endif
+
+void pb_gessm_packed_policy(
+    const pb_hls_u32 *a_ptr, const pb_hls_u32 *a_pack_ptr,
+    pb_hls_lword *a_lane0, pb_hls_lword *a_lane1, pb_hls_lword *a_lane2, pb_hls_lword *a_lane3,
+    const pb_hls_u32 *l_ptr, const pb_hls_u32 *l_pack_ptr,
+    const pb_hls_lword *l_lane0, const pb_hls_lword *l_lane1, const pb_hls_lword *l_lane2, const pb_hls_lword *l_lane3,
+    pb_hls_u32 a_rows, pb_hls_u32 a_cols, pb_hls_u32 &status, bool closed)
+{
+#if PB_GESSM_VARIANT >= 4
+#pragma HLS ALLOCATION function instances=pb_gessm4_prefetch_compute_packed limit=1
+#ifndef PB_GESSM_PREDICATED_DIV
+#pragma HLS ALLOCATION function instances=pb_gessm_nonunit_divide limit=1
+#endif
+#endif
     pb_hls_f32 work_even[PB_FACTOR2_BANK_N], work_odd[PB_FACTOR2_BANK_N];
     pb_hls_f32 delta0[PB_HLS_MAX_N], delta1[PB_HLS_MAX_N];
     pb_hls_f32 delta2[PB_HLS_MAX_N], delta3[PB_HLS_MAX_N];
 #pragma HLS BIND_STORAGE variable=work_even type=ram_2p impl=bram
 #pragma HLS BIND_STORAGE variable=work_odd type=ram_2p impl=bram
+#if defined(PB_HLS_GESSM_DELTA_URAM)
+#pragma HLS BIND_STORAGE variable=delta0 type=ram_2p impl=uram latency=2
+#pragma HLS BIND_STORAGE variable=delta1 type=ram_2p impl=uram latency=2
+#pragma HLS BIND_STORAGE variable=delta2 type=ram_2p impl=uram latency=2
+#pragma HLS BIND_STORAGE variable=delta3 type=ram_2p impl=uram latency=2
+#else
 #pragma HLS BIND_STORAGE variable=delta0 type=ram_2p impl=bram
 #pragma HLS BIND_STORAGE variable=delta1 type=ram_2p impl=bram
 #pragma HLS BIND_STORAGE variable=delta2 type=ram_2p impl=bram
 #pragma HLS BIND_STORAGE variable=delta3 type=ram_2p impl=bram
+#endif
     status = PB_HLS_OK;
     if (a_rows == 0U || a_cols == 0U || a_rows > PB_HLS_MAX_N || a_cols > PB_HLS_MAX_N) {
         status = PB_HLS_BAD_SIZE; return;
     }
     for (pb_hls_u32 col = 0U; col < a_cols; ++col) {
+        // A structurally empty RHS has no output slots in this in-place solve.
+        if (a_ptr[col] == a_ptr[col + 1U]) continue;
         for (pb_hls_u32 row = 0U; row < a_rows; ++row) {
 #pragma HLS PIPELINE II=1
             pb_private_set_base4(work_even, work_odd, delta0, delta1, delta2, delta3, row, 0.0f);
@@ -1068,7 +1169,42 @@ extern "C" void pb_gessm_csc_tv_factor4_packed_all(
             if (row >= a_rows) { status = PB_HLS_BAD_PATTERN; return; }
             pb_private_set_base4(work_even, work_odd, delta0, delta1, delta2, delta3, row, pb_lword_value(item));
         }
+#if PB_GESSM_VARIANT >= 2
+#if PB_GESSM_VARIANT >= 3
+        // In a certified full CSC column the row of entry d is exactly d.
+        // Without a certificate always visit all rows, including implicit fill.
+        const bool indexed = closed && a_ptr[col+1U]-a_ptr[col] < a_rows;
+#else
+        const bool indexed = closed;
+#endif
+#if PB_GESSM_VARIANT >= 4
+        if (!indexed) {
+            GESSM_SEQUENTIAL_K: for (pb_hls_u32 k=0; k<a_rows; ++k) {
+                if (!pb_gessm_pivot(k,l_ptr,l_pack_ptr,l_lane0,l_lane1,l_lane2,l_lane3,
+                                    work_even,work_odd,delta0,delta1,delta2,delta3)) {
+                    status=PB_HLS_BAD_PATTERN; return;
+                }
+            }
+        } else
+        GESSM_INDEXED_K: for (pb_hls_u32 pos=a_ptr[col]; pos<a_ptr[col+1U]; ++pos) {
+            const pb_hls_u32 k=pb_lword_row(pb_csc4_read_word(a_ptr,a_pack_ptr,
+                a_lane0,a_lane1,a_lane2,a_lane3,col,pos));
+#else
+        const pb_hls_u32 start=indexed?a_ptr[col]:0U, stop=indexed?a_ptr[col+1U]:a_rows;
+        for (pb_hls_u32 pos=start; pos<stop; ++pos) {
+            const pb_hls_u32 k=indexed?pb_lword_row(pb_csc4_read_word(a_ptr,a_pack_ptr,
+                a_lane0,a_lane1,a_lane2,a_lane3,col,pos)):pos;
+#endif
+#else
         for (pb_hls_u32 k = 0U; k < a_rows; ++k) {
+#endif
+#if PB_GESSM_VARIANT >= 4
+            if (!pb_gessm_pivot(k,l_ptr,l_pack_ptr,l_lane0,l_lane1,l_lane2,l_lane3,
+                                work_even,work_odd,delta0,delta1,delta2,delta3)) {
+                status=PB_HLS_BAD_PATTERN; return;
+            }
+#else
+            // Preserve the frozen single-loop source for the V0--V3 RTL controls.
             const pb_hls_f32 rhs = pb_private_get4(work_even, work_odd, delta0, delta1, delta2, delta3, k);
             if (pb_hls_small(rhs)) continue;
             const pb_hls_u32 nnz = l_ptr[k + 1U] - l_ptr[k];
@@ -1077,10 +1213,19 @@ extern "C" void pb_gessm_csc_tv_factor4_packed_all(
             if (nnz == 0U || wc == 0U || pb_lword_row(l_lane0[wb]) != k || pb_hls_small(pb_lword_value(l_lane0[wb]))) {
                 status = PB_HLS_BAD_PATTERN; return;
             }
-            const pb_hls_f32 x = rhs / pb_lword_value(l_lane0[wb]);
+            const pb_hls_f32 diag=pb_lword_value(l_lane0[wb]);
+#if PB_GESSM_VARIANT >= 1 && !defined(PB_GESSM_PREDICATED_DIV)
+            pb_hls_f32 x=rhs;
+            if(diag!=1.0f)pb_gessm_nonunit_divide(rhs,diag,x);
+#elif PB_GESSM_VARIANT >= 1
+            const pb_hls_f32 x = diag==1.0f ? rhs : rhs/diag;
+#else
+            const pb_hls_f32 x = rhs/diag;
+#endif
             pb_private_set_base4(work_even, work_odd, delta0, delta1, delta2, delta3, k, x);
             if (!pb_hls_small(x) && nnz > 1U)
                 pb_gessm4_prefetch_compute_packed(l_lane0, l_lane1, l_lane2, l_lane3, wb, wc, nnz, x, delta0, delta1, delta2, delta3);
+#endif
         }
         for (pb_hls_u32 p = a_ptr[col]; p < a_ptr[col + 1U]; ++p) {
 #pragma HLS PIPELINE II=1
@@ -1101,6 +1246,10 @@ extern "C" void pb_getrf_csc_factor4_packed_all(
     pb_hls_lword *u_lane0, pb_hls_lword *u_lane1, pb_hls_lword *u_lane2, pb_hls_lword *u_lane3,
     pb_hls_u32 n, pb_hls_f32 pivot_eps, pb_hls_u32 &status)
 {
+#if defined(PB_ROLL_WORKER_SAFE_ABI)
+#pragma HLS INLINE
+#endif
+#if !defined(PB_ROLL_WORKER_SAFE_ABI)
 #pragma HLS INTERFACE m_axi port=a_ptr offset=slave bundle=getrf4a_meta depth=4097
 #pragma HLS INTERFACE m_axi port=a_pack_ptr offset=slave bundle=getrf4a_meta depth=4097
 #pragma HLS INTERFACE m_axi port=a_lane0 offset=slave bundle=getrf4a_l0 depth=65536
@@ -1141,14 +1290,22 @@ extern "C" void pb_getrf_csc_factor4_packed_all(
 #pragma HLS INTERFACE s_axilite port=pivot_eps bundle=control
 #pragma HLS INTERFACE s_axilite port=status bundle=control
 #pragma HLS INTERFACE s_axilite port=return bundle=control
+#endif
     pb_hls_f32 base_even[PB_FACTOR2_BANK_N], base_odd[PB_FACTOR2_BANK_N];
     pb_hls_f32 d0[PB_HLS_MAX_N], d1[PB_HLS_MAX_N], d2[PB_HLS_MAX_N], d3[PB_HLS_MAX_N];
 #pragma HLS BIND_STORAGE variable=base_even type=ram_2p impl=bram
 #pragma HLS BIND_STORAGE variable=base_odd type=ram_2p impl=bram
+#if defined(PB_HLS_GETRF_DELTA_URAM)
+#pragma HLS BIND_STORAGE variable=d0 type=ram_2p impl=uram latency=2
+#pragma HLS BIND_STORAGE variable=d1 type=ram_2p impl=uram latency=2
+#pragma HLS BIND_STORAGE variable=d2 type=ram_2p impl=uram latency=2
+#pragma HLS BIND_STORAGE variable=d3 type=ram_2p impl=uram latency=2
+#else
 #pragma HLS BIND_STORAGE variable=d0 type=ram_2p impl=bram
 #pragma HLS BIND_STORAGE variable=d1 type=ram_2p impl=bram
 #pragma HLS BIND_STORAGE variable=d2 type=ram_2p impl=bram
 #pragma HLS BIND_STORAGE variable=d3 type=ram_2p impl=bram
+#endif
     status = PB_HLS_OK;
     if (n == 0U || n > PB_HLS_MAX_N) { status = PB_HLS_BAD_SIZE; return; }
     for (pb_hls_u32 col = 0U; col < n; ++col) {
@@ -1348,10 +1505,17 @@ extern "C" void pb_getrf_csc_factor4_ii1_shadow(
     pb_hls_lword packed2[PB_FACTOR4_PACK_N], packed3[PB_FACTOR4_PACK_N];
 #pragma HLS BIND_STORAGE variable=base_even type=ram_2p impl=bram
 #pragma HLS BIND_STORAGE variable=base_odd type=ram_2p impl=bram
+#if defined(PB_HLS_GETRF_DELTA_URAM)
+#pragma HLS BIND_STORAGE variable=d0 type=ram_2p impl=uram latency=2
+#pragma HLS BIND_STORAGE variable=d1 type=ram_2p impl=uram latency=2
+#pragma HLS BIND_STORAGE variable=d2 type=ram_2p impl=uram latency=2
+#pragma HLS BIND_STORAGE variable=d3 type=ram_2p impl=uram latency=2
+#else
 #pragma HLS BIND_STORAGE variable=d0 type=ram_2p impl=bram
 #pragma HLS BIND_STORAGE variable=d1 type=ram_2p impl=bram
 #pragma HLS BIND_STORAGE variable=d2 type=ram_2p impl=bram
 #pragma HLS BIND_STORAGE variable=d3 type=ram_2p impl=bram
+#endif
 #pragma HLS BIND_STORAGE variable=packed0 type=ram_2p impl=bram
 #pragma HLS BIND_STORAGE variable=packed1 type=ram_2p impl=bram
 #pragma HLS BIND_STORAGE variable=packed2 type=ram_2p impl=bram
@@ -1560,6 +1724,10 @@ extern "C" void pb_tstrf_csc_tv_factor4_packed_all(
     const pb_hls_lword *u_lane0, const pb_hls_lword *u_lane1, const pb_hls_lword *u_lane2, const pb_hls_lword *u_lane3,
     pb_hls_u32 a_rows, pb_hls_u32 a_cols, pb_hls_f32 pivot_eps, pb_hls_u32 &status)
 {
+#if defined(PB_ROLL_WORKER_SAFE_ABI)
+#pragma HLS INLINE
+#endif
+#if !defined(PB_ROLL_WORKER_SAFE_ABI)
 #pragma HLS INTERFACE m_axi port=a_ptr offset=slave bundle=tstrf4a_meta depth=4097
 #pragma HLS INTERFACE m_axi port=a_pack_ptr offset=slave bundle=tstrf4a_meta depth=4097
 #pragma HLS INTERFACE m_axi port=a_lane0 offset=slave bundle=tstrf4a_l0 depth=65536
@@ -1589,15 +1757,23 @@ extern "C" void pb_tstrf_csc_tv_factor4_packed_all(
 #pragma HLS INTERFACE s_axilite port=pivot_eps bundle=control
 #pragma HLS INTERFACE s_axilite port=status bundle=control
 #pragma HLS INTERFACE s_axilite port=return bundle=control
+#endif
     pb_hls_f32 base_even[PB_FACTOR2_BANK_N], base_odd[PB_FACTOR2_BANK_N];
     pb_hls_f32 d0[PB_HLS_MAX_N], d1[PB_HLS_MAX_N], d2[PB_HLS_MAX_N], d3[PB_HLS_MAX_N];
     pb_hls_u32 mark_even[PB_FACTOR2_BANK_N], mark_odd[PB_FACTOR2_BANK_N];
 #pragma HLS BIND_STORAGE variable=base_even type=ram_2p impl=bram
 #pragma HLS BIND_STORAGE variable=base_odd type=ram_2p impl=bram
+#if defined(PB_HLS_TSTRF_DELTA_URAM)
+#pragma HLS BIND_STORAGE variable=d0 type=ram_2p impl=uram latency=2
+#pragma HLS BIND_STORAGE variable=d1 type=ram_2p impl=uram latency=2
+#pragma HLS BIND_STORAGE variable=d2 type=ram_2p impl=uram latency=2
+#pragma HLS BIND_STORAGE variable=d3 type=ram_2p impl=uram latency=2
+#else
 #pragma HLS BIND_STORAGE variable=d0 type=ram_2p impl=bram
 #pragma HLS BIND_STORAGE variable=d1 type=ram_2p impl=bram
 #pragma HLS BIND_STORAGE variable=d2 type=ram_2p impl=bram
 #pragma HLS BIND_STORAGE variable=d3 type=ram_2p impl=bram
+#endif
     status = PB_HLS_OK;
     if (a_rows == 0U || a_cols == 0U || a_rows > PB_HLS_MAX_N || a_cols > PB_HLS_MAX_N) { status = PB_HLS_BAD_SIZE; return; }
     for (pb_hls_u32 r = 0U; r < a_rows; ++r) { pb_mark_set(mark_even, mark_odd, r, 0U); }
@@ -1671,6 +1847,10 @@ extern "C" void pb_ssssm_csc_tv_factor4_packed_all(
     const pb_hls_lword *u_lane0, const pb_hls_lword *u_lane1, const pb_hls_lword *u_lane2, const pb_hls_lword *u_lane3,
     pb_hls_u32 a_rows, pb_hls_u32 a_cols, pb_hls_u32 shared_dim, pb_hls_u32 &status)
 {
+#if defined(PB_ROLL_WORKER_SAFE_ABI)
+#pragma HLS INLINE
+#endif
+#if !defined(PB_ROLL_WORKER_SAFE_ABI)
 #pragma HLS INTERFACE m_axi port=a_ptr offset=slave bundle=ssssm4a_meta depth=4097
 #pragma HLS INTERFACE m_axi port=a_pack_ptr offset=slave bundle=ssssm4a_meta depth=4097
 #pragma HLS INTERFACE m_axi port=a_lane0 offset=slave bundle=ssssm4a_l0 depth=65536
@@ -1712,6 +1892,7 @@ extern "C" void pb_ssssm_csc_tv_factor4_packed_all(
 #pragma HLS INTERFACE s_axilite port=shared_dim bundle=control
 #pragma HLS INTERFACE s_axilite port=status bundle=control
 #pragma HLS INTERFACE s_axilite port=return bundle=control
+#endif
     pb_hls_f32 base_even[PB_FACTOR2_BANK_N], base_odd[PB_FACTOR2_BANK_N];
     pb_hls_f32 d0[PB_HLS_MAX_N], d1[PB_HLS_MAX_N], d2[PB_HLS_MAX_N], d3[PB_HLS_MAX_N];
     pb_hls_u32 mark_even[PB_FACTOR2_BANK_N], mark_odd[PB_FACTOR2_BANK_N];
@@ -1902,7 +2083,11 @@ extern "C" void pb_ssssm_csc_tv_factor4_streammerge_shadow(
 #pragma HLS INTERFACE s_axilite port=status bundle=control
 #pragma HLS INTERFACE s_axilite port=return bundle=control
     pb_hls_f32 acc[PB_HLS_MAX_N];
+#if defined(PB_HLS_SSSSM_DELTA_URAM)
+#pragma HLS BIND_STORAGE variable=acc type=ram_2p impl=uram latency=2
+#else
 #pragma HLS BIND_STORAGE variable=acc type=ram_2p impl=bram
+#endif
     status = PB_HLS_OK;
     if (a_rows == 0U || a_cols == 0U || shared_dim == 0U ||
         a_rows > PB_HLS_MAX_N || a_cols > PB_HLS_MAX_N || shared_dim > PB_HLS_MAX_N) {
@@ -2032,9 +2217,21 @@ static void pb_ssssm_merge2(
         pb_hls_u32 row = 0xffffffffU;
         if (v0 && x0.row < row) row=x0.row;
         if (v1 && x1.row < row) row=x1.row;
-        pb_hls_f32 sum=0.0f;
-        if (v0 && x0.row==row) { sum += x0.value; x0=in0->read(); v0=!x0.end; }
-        if (v1 && x1.row==row) { sum += x1.value; x1=in1->read(); v1=!x1.end; }
+        const bool take0 = v0 && x0.row==row;
+        const bool take1 = v1 && x1.row==row;
+
+        /*
+         * At least one input owns `row`.  Passing a lone value through avoids
+         * synthesising `0 + value`; when both inputs own the row, exactly one
+         * floating-point adder is required.  The old expression formed two
+         * dependent additions (`0 + x0`, then `+ x1`) on the DATAFLOW critical
+         * path even though the first addition is an identity operation.
+         */
+        const pb_hls_f32 sum =
+            (take0 && take1) ? (x0.value + x1.value) :
+            (take0 ? x0.value : x1.value);
+        if (take0) { x0=in0->read(); v0=!x0.end; }
+        if (take1) { x1=in1->read(); v1=!x1.end; }
         pb_ssssm_stream_item y; y.row=row; y.value=sum; y.end=false; out->write(y);
     }
     out->write(pb_ssssm_end_item());
@@ -2110,6 +2307,10 @@ extern "C" void pb_ssssm_csc_tv_factor4_streammerge4_shadow(
     const pb_hls_lword *u_lane0, const pb_hls_lword *u_lane1, const pb_hls_lword *u_lane2, const pb_hls_lword *u_lane3,
     pb_hls_u32 a_rows, pb_hls_u32 a_cols, pb_hls_u32 shared_dim, pb_hls_u32 &status)
 {
+#if defined(PB_ROLL_WORKER_SAFE_ABI)
+#pragma HLS INLINE
+#endif
+#if !defined(PB_ROLL_WORKER_SAFE_ABI)
 #pragma HLS INTERFACE m_axi port=a_ptr offset=slave bundle=sm4_meta depth=4097
 #pragma HLS INTERFACE m_axi port=a_pack_ptr offset=slave bundle=sm4_meta depth=4097
 #pragma HLS INTERFACE m_axi port=a_lane0 offset=slave bundle=sm4_a0 depth=65536
@@ -2151,8 +2352,13 @@ extern "C" void pb_ssssm_csc_tv_factor4_streammerge4_shadow(
 #pragma HLS INTERFACE s_axilite port=shared_dim bundle=control
 #pragma HLS INTERFACE s_axilite port=status bundle=control
 #pragma HLS INTERFACE s_axilite port=return bundle=control
+#endif
     pb_hls_f32 acc[PB_HLS_MAX_N];
+#if defined(PB_HLS_SSSSM_DELTA_URAM)
+#pragma HLS BIND_STORAGE variable=acc type=ram_2p impl=uram latency=2
+#else
 #pragma HLS BIND_STORAGE variable=acc type=ram_2p impl=bram
+#endif
     status=PB_HLS_OK;
     if (a_rows==0U || a_cols==0U || shared_dim==0U || a_rows>PB_HLS_MAX_N || a_cols>PB_HLS_MAX_N || shared_dim>PB_HLS_MAX_N) { status=PB_HLS_BAD_SIZE; return; }
     for (pb_hls_u32 col=0U; col<a_cols; ++col) {
@@ -2165,7 +2371,17 @@ extern "C" void pb_ssssm_csc_tv_factor4_streammerge4_shadow(
         for (pb_hls_u32 up=u_ptr[col]; up<u_ptr[col+1U]; ++up) {
             const pb_hls_lword uw=pb_csc4_read_word(u_ptr,u_pack_ptr,u_lane0,u_lane1,u_lane2,u_lane3,col,up);
             const pb_hls_u32 k=pb_lword_row(uw);
+            /* In a column-tile view, a_cols is the number of target columns
+             * resident in the ping/pong buffer, while k remains an index in
+             * the complete shared L dimension.  Comparing k with the local
+             * tile width rejects valid U entries.  Full-view builds retain
+             * the legacy guard; the exact tile adapter validates k against
+             * shared_dim, which is the actual L-column bound. */
+#if defined(PB_SSSSM_COLUMN_TILE_VIEW)
+            if (k>=shared_dim || l_ptr[k+1U]-l_ptr[k]>PB_HLS_MAX_N) { status=PB_HLS_BAD_PATTERN; return; }
+#else
             if (k>=shared_dim || k>=a_cols || l_ptr[k+1U]-l_ptr[k]>PB_HLS_MAX_N) { status=PB_HLS_BAD_PATTERN; return; }
+#endif
             pb_ssssm_streammerge4_one(a_ptr,a_pack_ptr,a_lane0,a_lane1,a_lane2,a_lane3,
                 l_ptr,l_pack_ptr,l_lane0,l_lane1,l_lane2,l_lane3,col,k,pb_lword_value(uw),a_rows,acc);
         }

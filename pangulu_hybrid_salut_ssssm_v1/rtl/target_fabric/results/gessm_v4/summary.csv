@@ -1,0 +1,3 @@
+case,gessm_tasks,gessm_total,gessm_median,gessm_min,gessm_max,all_compute,compute_critical_path,issue_to_final_commit_ack,scheduler_cycles,edges_checked,checked,produced,changed,hits,misses,stale,frozen_words,panel_refill_bytes
+baseline,104,562312,5262.0,4994,6191,1070299,337953,464638,464643,922,684,684,557,130,554,0,18120,162048
+optimized,104,73778,510.0,115,2119,581765,177279,314335,314340,922,684,684,557,113,571,0,18120,171040

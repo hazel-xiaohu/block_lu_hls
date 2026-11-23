@@ -1,0 +1,4 @@
+group,tasks,full_cols,sparse_cols,full_k_steps,v3_cycles,v4_cycles,saved,faster,tied,slower
+all,104,48,217,768,74546,73778,768,27,77,0
+full_only,27,48,0,768,36087,35319,768,27,0,0
+sparse_only,77,0,217,0,38459,38459,0,0,77,0

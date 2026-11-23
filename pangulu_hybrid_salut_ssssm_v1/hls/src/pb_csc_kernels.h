@@ -13,6 +13,12 @@ typedef float pb_hls_f32;
  * instead of separate reads for the two members of a C struct. */
 typedef pb_hls_u64 pb_hls_lword;
 
+// Worker command only; never a new DAG kind. Set only after host-side closure proof.
+static const pb_hls_u32 PB_CMD_GESSM_CLOSED = 0x101U;
+#ifndef PB_GESSM_VARIANT
+#define PB_GESSM_VARIANT 3
+#endif
+
 enum pb_lu_shared_mode {
     PB_LU_SHARED_GETRF = 0,
     PB_LU_SHARED_GESSM = 1,
@@ -127,6 +133,11 @@ extern "C" void pb_gessm_csc_tv_factor4_packed_all(
     const pb_hls_lword *l_lane0, const pb_hls_lword *l_lane1,
     const pb_hls_lword *l_lane2, const pb_hls_lword *l_lane3,
     pb_hls_u32 a_rows, pb_hls_u32 a_cols, pb_hls_u32 &status);
+
+void pb_gessm_packed_policy(
+    const pb_hls_u32*, const pb_hls_u32*, pb_hls_lword*, pb_hls_lword*, pb_hls_lword*, pb_hls_lword*,
+    const pb_hls_u32*, const pb_hls_u32*, const pb_hls_lword*, const pb_hls_lword*, const pb_hls_lword*, const pb_hls_lword*,
+    pb_hls_u32, pb_hls_u32, pb_hls_u32&, bool);
 
 extern "C" void pb_tstrf_csc_tv_factor4_packed_all(
     const pb_hls_u32 *a_ptr, const pb_hls_u32 *a_pack_ptr,
