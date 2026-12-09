@@ -1,5 +1,7 @@
 # PanguLU Hybrid SALUT/SSSSM Accelerator v1
 
+[Four-PEG P15 accelerator with PS/DDR descriptors, board build and XSim regression](experiments/architecture_v1_1/peg_board/p15/README.md).
+
 Board-validated baseline (2026-11-26): [architecture diagram, module-to-source map and paired M2/M9 results](docs/FROZEN_SPARSE_FOLD_20261126.md).
 
 This is an independent shadow project for the `xczu15eg-ffvb1156-2-i`.

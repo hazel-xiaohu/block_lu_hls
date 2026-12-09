@@ -37,6 +37,13 @@ enum pb_hls_status {
     PB_HLS_TIMEOUT = 3
 };
 
+#ifdef PB_ROLL_PAGED_PANELS
+// One L column and one A column, both rebased to packed word zero.
+void pb_paged_ss_update(unsigned an,unsigned ln,const pb_hls_lword *a0,const pb_hls_lword *a1,
+    const pb_hls_lword *a2,const pb_hls_lword *a3,const pb_hls_lword *l0,const pb_hls_lword *l1,
+    const pb_hls_lword *l2,const pb_hls_lword *l3,float factor,unsigned rows,float *acc);
+#endif
+
 extern "C" void pb_getrf_csc(
     const pb_hls_u32 *a_ptr, const pb_hls_u32 *a_idx,
     const pb_hls_f32 *a_val, const pb_hls_u32 *l_ptr,

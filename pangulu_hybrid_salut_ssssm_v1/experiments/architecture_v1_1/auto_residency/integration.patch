@@ -1,0 +1,566 @@
+--- a/peg_link.sv
++++ b/peg_link.sv
+@@ -1,7 +1,8 @@
+ interface peg_link;
+     logic tile_valid,tile_ready,tile_done,tile_error,finish;
+     logic [8:0] parent_tag;
+-    logic [1:0] kind; logic [2:0] chain_step; logic chain_lookahead; logic [1:0] full_csc_options;
++    logic [1:0] kind; logic [2:0] chain_step; logic chain_lookahead; logic [31:0] target_id,successor_target;
++    logic successor_valid;logic [1:0] successor_kind;logic [8:0] successor_gid;
+     logic [6:0] rows,cols;
+     logic [31:0] eps;
+     logic [63:0][5:0] column_map;
+@@ -24,10 +25,10 @@
+     logic arvalid,arready,rvalid,rready,rlast,awvalid,awready,wvalid,wready,wlast,bvalid,bready;
+     logic [1:0] rresp,bresp;
+     logic [7:0] arlen,awlen; logic [255:0] rdata,wdata;logic [31:0] wstrb;
+-    modport control(input tile_valid,finish,parent_tag,kind,chain_step,chain_lookahead,full_csc_options,rows,cols,eps,column_map,
++    modport control(input tile_valid,finish,parent_tag,kind,successor_valid,successor_kind,successor_gid,successor_target,chain_lookahead,target_id,rows,cols,eps,column_map,
+                     cmd_valid,cmd_key,cmd_rows,cmd_users,op_valid,op_seq,op_col,op_scalar,op_rows,
+                     source_mask,amask,lmask,umask,target_mask,u_present,u_value,diag,src,dst,dst_u,
+-                    output tile_ready,tile_done,tile_error,cmd_index,op_index,k,j,js);
++                    output chain_step,tile_ready,tile_done,tile_error,cmd_index,op_index,k,j,js);
+ endinterface
+ 
+ interface pool_link;
+--- a/cluster.sv
++++ b/cluster.sv
+@@ -1,4 +1,4 @@
+-module m9_peg_cluster #(parameter P=8)(
++module m9_peg_cluster #(parameter P=8, N=285)(
+     input logic clk,rst, peg_link.control link[P], pool_link.master pool,
+     output logic [8:0] next_gid,
+     input logic [P-1:0] eligible,
+@@ -26,12 +26,27 @@
+     shared_pool #(.P(P)) arbiter(.clk,.rst,.local_port(lanes),.pool(shared));
+     parent_input_stage input_stage(.clk,.rst,.reservation,.promote,.descriptor_valid,.can_start_load,
+         .descriptor_addr,.descriptor_beats,.release_parent,.reserved_pe,.reserved_gid,
+-        .owner_gid,.available(stage_available),.loaded(stage_loaded),.fault(stage_error),
++        .owner_gid(72'(owner_gid)),.available(stage_available),.loaded(stage_loaded),.fault(stage_error),
+         .owner(staged_owner),.tag(staged_gid),.local_bus(shared),.pool);
+-    dag_dispatch #(.P(P)) scheduler(.*);
++    wire [$clog2(P)-1:0] reservation_index;
++    assign reserved_pe=3'(reservation_index);
++    dag_dispatch #(.P(P),.N(N)) scheduler(.reserved_pe(reservation_index),.*);
+     for(genvar p=0;p<P;p++) begin: worker
+         Block_Task_Descriptor desc;
+-        logic result_valid,ready,inflight,fault;
++        logic result_valid,ready,inflight,fault,retained;
++        wire owner_ok;
++        wire [2:0] next_step;
++        logic [2:0] active_step;
++        always_ff @(posedge clk)begin
++            if(rst)active_step<=0;
++            else if(link[p].tile_valid && link[p].tile_ready)active_step<=next_step;
++        end
++        assign link[p].chain_step=inflight ? active_step : next_step;
++        resident_dispatch residency(.clk,.rst,.accept(link[p].tile_valid && link[p].tile_ready),
++            .gid(owner_gid[p]),.kind(link[p].kind),.target_id(link[p].target_id),
++            .successor_valid(link[p].successor_valid),.successor_gid(link[p].successor_gid),
++            .successor_kind(link[p].successor_kind),.successor_target(link[p].successor_target),
++            .owner_ok,.retained,.step(next_step));
+         logic [31:0] result_gid,status;
+         always_comb begin
+             desc='0;desc.gid=owner_gid[p];desc.opcode=opcode_t'(link[p].kind);
+@@ -39,13 +54,13 @@
+             desc.inner_dim=link[p].kind==2?link[p].cols:link[p].kind==3?64:link[p].rows;
+         end
+         wire owns=busy[p] && link[p].parent_tag==owner_gid[p];
+-        wire admit=owns && !inflight && !error && !link[p].finish;
++        wire admit=owns && owner_ok && !inflight && !error && !link[p].finish;
+         assign link[p].tile_ready=admit && ready;
+         assign link[p].tile_error=fault;
+         assign link[p].tile_done=result_valid && inflight && result_gid==owner_gid[p] && status==0;
+         assign returned_gid[p]=link[p].parent_tag;
+-        assign failed[p]=fault || (result_valid && (!inflight || status!=0 || result_gid!=owner_gid[p])) ||
+-                         (link[p].finish && (!owns || inflight || link[p].tile_valid));
++        assign failed[p]=(owns && !inflight && link[p].tile_valid && !owner_ok) || fault || (result_valid && (!inflight || status!=0 || result_gid!=owner_gid[p])) ||
++                         (link[p].finish && (!owns || inflight || retained || link[p].tile_valid));
+         assign retire[p]=owns && !inflight && link[p].finish && !error && !failed[p];
+         always_ff @(posedge clk) begin
+             if(rst) begin inflight<=0;fault<=0;end
+@@ -60,7 +75,7 @@
+             .panel_source_mask(link[p].source_mask),.panel_target_mask(link[p].target_mask),
+             .panel_u_present(link[p].u_present),.panel_u(link[p].u_value),.panel_u_diag(link[p].diag),
+             .store_l_mask(link[p].lmask),.store_u_mask(link[p].umask),
+-            .full_csc_options(link[p].full_csc_options),.chain_step(link[p].chain_step),.chain_lookahead(link[p].chain_lookahead),.identity_certified(1'b0),.variant(2'd2),.src(link[p].src),.dst(link[p].dst),
++            .target_id(link[p].target_id),.chain_step(link[p].chain_step),.chain_lookahead(link[p].chain_lookahead),.identity_certified(1'b0),.variant(2'd2),.src(link[p].src),.dst(link[p].dst),
+             .result_valid,.result_ready(1'b1),.result_status(status),.result_gid,
+             .column_map(link[p].column_map),.cmd_index(link[p].cmd_index),.cmd_valid(link[p].cmd_valid),.cmd_key(link[p].cmd_key),
+             .cmd_rows(link[p].cmd_rows),.cmd_users(link[p].cmd_users),.op_index(link[p].op_index),.op_valid(link[p].op_valid),
+--- a/ssssm_memory_control.sv
++++ b/ssssm_memory_control.sv
+@@ -2,7 +2,7 @@
+ // Gate the PE task handshake with this controller. Descriptor and memory
+ // arguments come from the same dispatch. The result channel may be stalled.
+ module ssssm_memory_control (
+-    input logic clk, rst, input logic [2:0] chain_step,
++    input logic clk, rst, input logic [31:0] target_id, input logic [2:0] chain_step,
+     input logic task_getrf, input logic [63:0] dst_u, output logic factor_store, factor_ack,
+     input logic factor_error,identity_csc, output logic identity_ack,
+     input logic task_valid, pe_task_ready, output logic task_ready, pe_task_valid,
+@@ -25,9 +25,12 @@
+     end
+     logic [1:0] selected;
+     logic two_results,writing_u;
+-    logic [2:0] expected_step,accepted_step;
+-    wire accepts_step=expected_step==0 ? chain_step<=1 :
+-                      chain_step==expected_step && gid==ack_gid;
++    logic resident;
++    logic [31:0] saved_target;
++    logic [2:0] accepted_step;
++    wire accepts_step=resident ?
++        chain_step inside {2,3,4} && gid==ack_gid && target_id==saved_target :
++        chain_step inside {0,1};
+     logic [63:0] saved_u;
+     assign factor_store=two_results && (state==COMMIT_START || state==COMMIT_WAIT);
+     wire bypass = variant == 2 && identity_csc;
+@@ -47,7 +50,7 @@
+     always_ff @(posedge clk) begin
+         if (rst) begin
+             state <= IDLE;
+-            expected_step<=0;accepted_step<=0;selected <= 0;
++            resident<=0;saved_target<=0;accepted_step<=0;selected <= 0;
+             two_results <= 0;
+             writing_u <= 0;
+             saved_u <= 0;
+@@ -57,7 +60,7 @@
+             result_status <= 0;
+         end else case (state)
+             IDLE: if (task_valid && task_ready) begin
+-                accepted_step<=chain_step;selected <= variant;two_results<=task_getrf;writing_u<=0;saved_u<=dst_u;
++                saved_target<=target_id;accepted_step<=chain_step;selected <= variant;two_results<=task_getrf;writing_u<=0;saved_u<=dst_u;
+                 ack_gid <= gid;
+                 dma_src <= src;
+                 dma_dst <= dst;
+@@ -84,7 +87,7 @@
+             end
+             COMPUTE: if (factor_error) begin result_status<=32'd4;state<=ABORT_PE;end
+                      else if((pe_done || early_step_done) && accepted_step>=1 && accepted_step<=3)begin
+-                         expected_step<=accepted_step+1'b1;state<=RESULT;
++                         resident<=1;state<=RESULT;
+                      end else if (store_valid) state <= COMMIT_START;
+             COMMIT_START: state <= COMMIT_WAIT;
+             COMMIT_WAIT: if (dma_done) begin
+@@ -94,9 +97,9 @@
+                     dma_dst<=saved_u;writing_u<=1;state<=COMMIT_START;
+                 end else state<=ACK;
+             end
+-            ACK: if (ack_ready)begin expected_step<=0;state<=RETIRE;end
++            ACK: if (ack_ready)begin resident<=0;state<=RETIRE;end
+             RETIRE: if (pe_done) state <= RESULT;
+-            ABORT_PE: begin expected_step<=0;state<=RESULT;end
++            ABORT_PE: begin resident<=0;state<=RESULT;end
+             RESULT: if (result_ready) state <= IDLE;
+             default: state <= IDLE;
+         endcase
+--- a/ssssm_memory_tile.sv
++++ b/ssssm_memory_tile.sv
+@@ -11,7 +11,7 @@
+     input logic [P-1:0][63:0] panel_target_mask,
+     input logic [P-1:0] panel_u_present, input logic [P-1:0][31:0] panel_u,
+     input logic [31:0] panel_u_diag,
+-    input logic [1:0] full_csc_options, input logic [2:0] chain_step, input logic chain_lookahead, input logic identity_certified, input logic [1:0] variant, input logic [63:0] src, dst,
++    input logic [31:0] target_id, input logic [2:0] chain_step, input logic chain_lookahead, input logic identity_certified, input logic [1:0] variant, input logic [63:0] src, dst,
+     output logic result_valid, input logic result_ready,
+     output logic [31:0] result_status, result_gid,
+ `include "peg_ports.svh"
+@@ -114,15 +114,8 @@
+     logic [63:0] dma_src,dma_dst;
+     logic [255:0] load_data,store_data;
+     logic identity_ack;
+-    logic [1:0] selected_full_io;
+-    always_ff @(posedge clk) begin
+-        if(rst)selected_full_io<=0;
+-        else if(task_valid && task_ready)
+-            selected_full_io<=task_desc.opcode==block_task_pkg::SSSSM && task_desc.rows==64 &&
+-                task_desc.cols==64 && chain_step!=0 ? full_csc_options : 0;
+-    end
+-    wire [31:0] target_mode=dma_mode==1 && selected_full_io[0] ? 6 :
+-                            dma_mode==3 && selected_full_io[1] ? 7 : dma_mode;
++    // All normal CSC reads and writes request structural detection inside tile_io.
++    wire [31:0] target_mode=dma_mode==1 ? 6 : dma_mode==3 ? 7 : dma_mode;
+     wire identity_csc = task_desc.opcode==block_task_pkg::SSSSM && identity_certified && !allow_fill && src[4:0]==0 && dst[4:0]==0;
+     wire [31:0] dma_nfill=fixed_mux_nfill;
+     wire dma_nfill_valid=fixed_dma?fixed_nfill_valid:normal_nfill_valid;
+--- a/service.cpp
++++ b/service.cpp
+@@ -1,6 +1,8 @@
+ // XSim resident pool and parent-to-tile command producer. The same lowering
+ // drives the real RTL endpoint or the fast numerical execution mode.
+-#include "tile_io.hpp"
++#include "source_window.hpp"
++#include "resident_schedule.hpp"
++#include <set>
+ #include <condition_variable>
+ #include <cstdlib>
+ #include <mutex>
+@@ -15,12 +17,15 @@
+     std::mutex m;std::condition_variable cv;std::thread thread;
+     State state=IDLE;Op op{}; Transfer tx;unsigned gid=0;std::string error;
+     unsigned count[4]{},rtl[4]{},parent_tiles=0,parent_rtl=0;bool real=false;
+-    bool prepared_first=false,real_first=false;
++    SourceWindow sources;
++    const std::vector<Op>* group=nullptr;
++    size_t index=0;
++    bool group_real=false,prepared_first=false,real_first=false;
+ };
+ std::unique_ptr<Context> workers[8],staged;
+ std::vector<Beat> staged_data;
+ Context& worker(int p){return *workers[p];}
+-bool seen_kind[4]{};bool seen_peg[8]{};
++
+ void wait_event(Context& c,std::unique_lock<std::mutex>& lock){
+     c.cv.wait(lock,[&]{return c.state!=Context::WORKING;});
+ }
+@@ -30,11 +35,15 @@
+     c.prepared_first=false;c.real_first=false;c.real=false;c.error.clear();
+     c.thread=std::thread([&,gid]{
+         try {
+-            execute(*image,gid,[&](Op o){
+-                std::unique_lock lock(c.m);c.op=o;c.state=Context::COMMAND;c.cv.notify_one();
++            ResidentSchedule schedule([&](const std::vector<Op>& group){
++              for(size_t index=0;index<group.size();++index){
++                Op o=group[index];
++                std::unique_lock lock(c.m);c.group=&group;c.index=index;c.op=o;c.state=Context::COMMAND;c.cv.notify_one();
+                 c.cv.wait(lock,[&]{return c.state==Context::WORKING;});
++              }
+             });
+-            std::lock_guard lock(c.m);c.state=Context::END;
++            lower_tiles(*image,gid,schedule);
++            std::lock_guard lock(c.m);c.group=nullptr;c.state=Context::END;
+         }catch(const std::exception& e){std::lock_guard lock(c.m);c.error=e.what();c.state=Context::FAILED;}
+         c.cv.notify_one();
+     });
+@@ -44,11 +53,14 @@
+ }
+ }
+ extern "C" void m9_init(const char* path,int mode){image=std::make_unique<Image>(path);sim_mode=mode;}
+-bool choose_rtl(unsigned gid,int kind,int p,bool first){
+-    if(sim_mode==4) return first && (gid==70 || gid==71);
+-    bool sample=!seen_kind[kind] || !seen_peg[p];
+-    bool whole=gid==15 || gid==26 || gid==159 || gid==284;
+-    return sim_mode==2 || ((sim_mode==1 || sim_mode==3) && sample) || (sim_mode==3 && whole);
++bool choose_group(Context& c){
++    if(sim_mode==2)return true;
++    if(sim_mode==0)return false;
++    static std::set<std::tuple<unsigned,bool,size_t>> sampled;
++    bool full=std::all_of(c.op.a->mask.begin(),c.op.a->mask.end(),[](Word w){return w==all;});
++    size_t length=c.group->size();
++    bool sample=c.op.kind==3 && ((full && (length==4 || length==1)) || (!full && length==2));
++    return sample && sampled.emplace(c.op.kind,full,length).second;
+ }
+ extern "C" int m9_stage(int p,int gid){
+     if(staged)throw std::runtime_error("double reservation");
+@@ -58,7 +70,7 @@
+     wait_event(*staged,lock);
+     if(staged->state==Context::FAILED)throw std::runtime_error(staged->error);
+     staged->prepared_first=true;
+-    staged->real_first=staged->state==Context::COMMAND && choose_rtl(gid,staged->op.kind,p,true);
++    staged->real_first=staged->state==Context::COMMAND && choose_group(*staged);
+     staged_data=staged->real_first ? Transfer::pack(*staged->op.a) : std::vector<Beat>{};
+     return staged_data.size();
+ }
+@@ -80,17 +92,36 @@
+     }
+     if(c.state==Context::FAILED){std::fprintf(stderr,"GID %u: %s\n",c.gid,c.error.c_str());return -1;}
+     auto& o=c.op;
+-    c.real=c.prepared_first ? c.real_first : choose_rtl(c.gid,o.kind,p,c.parent_tiles==0);
++    if(c.index==0){
++        c.group_real=c.prepared_first ? c.real_first : choose_group(c);
++        if(c.group_real)c.sources.prepare(*c.group);
++    }
++    c.real=c.group_real;
+     c.prepared_first=false;
+     ++c.parent_tiles;
+     c.count[o.kind]++;
+-    if(c.real){++c.parent_rtl;seen_kind[o.kind]=true;seen_peg[p]=true;c.rtl[o.kind]++;c.tx.prepare(o);return 2;}
++    if(c.real){++c.parent_rtl;c.rtl[o.kind]++;c.tx.prepare(o,&c.sources.map);return 2;}
+     evaluate(o);return 1;
+ }
+-extern "C" void m9_ack(int p){auto& c=worker(p);if(c.real)c.tx.commit();advance(c);}
++extern "C" void m9_ack(int p){auto& c=worker(p);if(c.real){
++    if(c.group->size()==1)c.tx.commit();
++    else {
++        bool first=c.index==0,last=c.index+1==c.group->size();
++        for(int slot=0;slot<2;slot++)for(auto mask:c.tx.transferred[slot])
++            if(mask!=((slot==0?first:last)?255:0)) throw std::runtime_error("resident AXI coverage");
++        if(last)c.tx.unpack(*c.op.a,1);
++    }
++}advance(c);}
+ extern "C" int m9_field(int p,int key){
+     const auto& o=worker(p).op;switch(key){case 0:return o.kind;case 1:return o.rows;case 2:return o.cols;
+-        case 3:return std::bit_cast<U>(o.eps);default:return o.guarded;}
++        case 3:return std::bit_cast<U>(o.eps);
++        case 5:return worker(p).index+1<worker(p).group->size();
++        case 9:{auto& c=worker(p);return c.index+1<c.group->size()?c.group->at(c.index+1).target_id:0;}
++        case 10:{auto& c=worker(p);return c.index+1<c.group->size()?c.group->at(c.index+1).kind:0;}
++        case 11:return worker(p).index;
++        case 6:return o.target_id;
++        case 7:return worker(p).sources.joined;
++        case 8:return worker(p).group->size();default:return o.guarded;}
+ }
+ extern "C" int m9_map(int p,int c){return worker(p).tx.physical[c];}
+ extern "C" unsigned long long m9_mask(int p,int role,int c){
+@@ -99,12 +130,15 @@
+     return m;
+ }
+ extern "C" int m9_value(int p,int role,int c,int r){
+-    auto& o=worker(p).op;Tile* t=role==1?o.l:o.u;return t?std::bit_cast<U>(t->v[c][r]):0;
++    auto& ctx=worker(p);auto& o=ctx.op;
++    Tile const* t=role==1?o.l:o.u;
++    if(role==1 && ctx.sources.joined){t=ctx.sources.left.at(c/64);c%=64;}
++    return t?std::bit_cast<U>(t->v[c][r]):0;
+ }
+-extern "C" int m9_size(int p,int engine){return engine==4?worker(p).tx.commands.size():worker(p).tx.steps[engine].size();}
++extern "C" int m9_size(int p,int engine){return engine==4?(worker(p).sources.joined?worker(p).sources.commands.size():worker(p).tx.commands.size()):worker(p).tx.steps[engine].size();}
+ extern "C" unsigned long long m9_entry(int p,int e,int idx,int field){
+-    auto& t=worker(p).tx;if(e==4){auto s=t.commands.at(idx);return field==0?s.k:field==1?s.users:s.rows;}
+-    auto s=t.steps[e].at(idx);return field==0?s.seq:field==1?s.col:field==2?s.scalar:s.rows;
++    auto& t=worker(p).tx;if(e==4){auto& ctx=worker(p);auto s=(ctx.sources.joined?ctx.sources.commands:t.commands).at(idx);return field==0?s.k:field==1?s.users:s.rows;}
++    auto s=t.steps[e].at(idx);return field==0?(worker(p).sources.joined && s.seq!=65535?s.seq+worker(p).sources.offset.at(worker(p).index):s.seq):field==1?s.col:field==2?s.scalar:s.rows;
+ }
+ extern "C" int m9_bus(int p,int addr,int lane,int store,int data){
+     int offset=addr-p*window;int slot=offset/segment,i=offset%segment;
+@@ -116,7 +150,7 @@
+ }
+ extern "C" int m9_check(const char* gold){
+     for(int p=0;p<8;p++){
+-        auto& c=worker(p);if(c.thread.joinable())c.thread.join();
++        if(!workers[p])continue;auto& c=worker(p);if(c.thread.joinable())c.thread.join();
+         std::printf("M9_WORKER peg=%d tiles=%u,%u,%u,%u rtl=%u,%u,%u,%u\n",p,
+             c.count[0],c.count[1],c.count[2],c.count[3],c.rtl[0],c.rtl[1],c.rtl[2],c.rtl[3]);
+     }
+--- a/tb.sv
++++ b/tb.sv
+@@ -14,7 +14,7 @@
+     import "DPI-C" function int m9_check(string path);
+     import "DPI-C" function int m9_stage(int p,int gid);
+     import "DPI-C" function int m9_staged_word(int idx,int lane);
+-    localparam P=8;
++    localparam P=`AUTO_PEGS;
+     logic clk=0,rst=1;
+     localparam STAGE_BASE=32'h10000000, GID_STRIDE=65536;
+     logic prefetch_enable,descriptor_valid=0,reservation,promote;
+@@ -24,7 +24,7 @@
+     wire [8:0] reserved_gid;
+     string flat,gold;int mode=1,cycle=0,peak=0,logfd,sim_limit;
+     wire [8:0] next_gid;
+-    wire [7:0] eligible=(mode==4 && (next_gid==70 || next_gid==71)) ? 8'h01 : 8'hff;
++    wire [P-1:0] eligible='1;
+     int option=1,trace_fd;
+     always @(negedge clk) begin
+         if(rst || !reservation) descriptor_valid=0;
+@@ -43,7 +43,7 @@
+     peg_link port[P]();
+     wire [P-1:0] busy;wire [P-1:0][8:0] owner_gid;wire done,error;
+     pool_link pool();
+-    m9_peg_cluster top(.clk,.rst,.link(port),.*);
++    m9_peg_cluster #(.P(P),.N(`AUTO_PARENTS)) top(.clk,.rst,.link(port),.*);
+     initial begin
+         if(!$value$plusargs("flat=%s",flat) || !$value$plusargs("gold=%s",gold)) $fatal(1,"images required");
+         void'($value$plusargs("mode=%d",mode));sim_limit=mode==2?2000000000:2500000;
+@@ -158,13 +158,13 @@
+         end
+     end
+     for(genvar p=0;p<P;p++)begin: driver
+-        logic [63:0] am[64],lm[64],um[64];logic [31:0] lv[64][64],uv[64][64];
+-        logic [10:0] ck[1024];logic [63:0] cr[1024];logic [3:0] cu[1024];
++        logic [63:0] am[64],lm[64],um[64];logic [31:0] lv[256][64],uv[64][64];
++        logic [10:0] ck[2048];logic [63:0] cr[2048];logic [3:0] cu[2048];
+         logic [15:0] seqs[4][1024];logic [5:0] col[4][1024];
+         logic [31:0] scalar[4][1024];logic [63:0] opmask[4][1024];int ops[4],cmds;
+         assign port[p].cmd_valid=port[p].cmd_index<cmds;
+-        assign port[p].cmd_key=ck[port[p].cmd_index[9:0]];assign port[p].cmd_rows=cr[port[p].cmd_index[9:0]];
+-        assign port[p].cmd_users=cu[port[p].cmd_index[9:0]];
++        assign port[p].cmd_key=ck[port[p].cmd_index[10:0]];assign port[p].cmd_rows=cr[port[p].cmd_index[10:0]];
++        assign port[p].cmd_users=cu[port[p].cmd_index[10:0]];
+         assign port[p].lmask=lm[port[p].j];assign port[p].umask=um[port[p].j];assign port[p].amask=am[port[p].j];
+         assign port[p].source_mask=port[p].kind==0?lm[port[p].k]:am[port[p].k];
+         assign port[p].diag=uv[port[p].k][port[p].k];
+@@ -175,19 +175,44 @@
+             assign port[p].op_scalar[b]=scalar[b][ix];assign port[p].op_rows[b]=opmask[b][ix];
+             assign port[p].target_mask[b]=am[j];assign port[p].u_present[b]=um[j][port[p].k];
+             assign port[p].u_value[b]=uv[j][port[p].k];
+-            assign source_data[p][b]=lv[key[5:0]][response_row[b][5:0]];
++            assign source_data[p][b]=lv[key[7:0]][response_row[b][5:0]];
+         end
+         assign port[p].dst=(p*6144+2048)*32;assign port[p].dst_u=(p*6144+4096)*32;
++        bit full_load_seen,full_commit_seen,ack_seen;
++        wire full_read_active=top.worker[p].peg.dma.grp_tile_io_Pipeline_full_read_fu_811_ap_start;
++        wire full_commit_active=top.worker[p].peg.dma.grp_full_csc_commit_fu_756_ap_start;
++        always @(posedge clk) if(!rst)begin
++            if(port[p].tile_valid && port[p].tile_ready)begin
++                full_load_seen=0;full_commit_seen=0;ack_seen=0;
++            end
++            full_load_seen|=full_read_active;
++            full_commit_seen|=full_commit_active;
++            if(top.worker[p].peg.ack_valid && top.worker[p].peg.ack_ready)begin
++                if(ack_seen)$fatal(1,"duplicate tile commit ACK");
++                ack_seen=1;
++            end
++            if(port[p].tile_done && port[p].kind==3)begin
++                automatic bit full=1;
++                automatic bit load=port[p].chain_step inside {0,1};
++                automatic bit commit=port[p].chain_step inside {0,4};
++                for(int c=0;c<64;c++)full &= &am[c];
++                if(full_load_seen!==(load && full) || full_commit_seen!==(commit && full) || ack_seen!==commit)
++                    $fatal(1,"CSC path/ACK mismatch gid=%d target=%d step=%d",port[p].parent_tag,port[p].target_id,port[p].chain_step);
++                $display("AUTO_TILE peg=%0d gid=%0d target=%0d length=%0d step=%0d full=%0d full_load=%0d full_commit=%0d ack=%0d",p,port[p].parent_tag,port[p].target_id,m9_field(p,8),port[p].chain_step,full,full_load_seen,full_commit_seen,ack_seen);
++            end
++        end
+         task automatic prepare;
+             port[p].kind=m9_field(p,0);port[p].rows=m9_field(p,1);port[p].cols=m9_field(p,2);port[p].eps=m9_field(p,3);
+             for(int c=0;c<64;c++)begin
+                 port[p].column_map[c]=m9_map(p,c);
+                 am[c]=m9_mask(p,0,c);lm[c]=m9_mask(p,1,c);um[c]=m9_mask(p,2,c);
+                 for(int r=0;r<64;r++)begin
+-                    lv[c][r]=m9_value(p,1,c,r);uv[c][r]=m9_value(p,2,c,r);
++                    if(!port[p].chain_lookahead || m9_field(p,11)==0)lv[c][r]=m9_value(p,1,c,r);uv[c][r]=m9_value(p,2,c,r);
+                 end
+             end
+-            cmds=m9_size(p,4);if(cmds>1024)$fatal;
++            if(port[p].chain_lookahead && m9_field(p,11)==0)
++                for(int c=64;c<64*m9_field(p,8);c++)for(int r=0;r<64;r++)lv[c][r]=m9_value(p,1,c,r);
++            cmds=m9_size(p,4);if(cmds>2048)$fatal;
+             for(int i=0;i<cmds;i++)begin ck[i]=m9_entry(p,4,i,0);cu[i]=m9_entry(p,4,i,1);cr[i]=m9_entry(p,4,i,2);end
+             for(int e=0;e<4;e++)begin
+                 ops[e]=m9_size(p,e);if(ops[e]>1024)$fatal;
+@@ -209,6 +234,12 @@
+                         if(token==2)begin
+                             port[p].src=prefetch_enable && tile_index==0 && staged_first[p] && staged_first_gid[p]==gid ?
+                                         STAGE_BASE+gid*GID_STRIDE : p*6144*32;
++                            port[p].successor_valid=m9_field(p,5);
++                            port[p].successor_gid=gid;
++                            port[p].successor_target=m9_field(p,9);
++                            port[p].successor_kind=m9_field(p,10);
++                            port[p].target_id=m9_field(p,6);
++                            port[p].chain_lookahead=m9_field(p,7);
+                             prepare();port[p].tile_valid=1;
+                             do @(posedge clk);while(!port[p].tile_ready);
+                             @(negedge clk);port[p].tile_valid=0;
+--- a/peg.sv
++++ b/peg.sv
+@@ -99,7 +99,17 @@
+     wire [31:0] panel_denom,inverse;
+     wire [3:0] slice;
+     wire [8:0] panel_stripe;
+-    wire [P-1:0][63:0] panel_rows,used;
++    // Each owner can issue one update batch per cycle. source_seq retains
++    // the full list tag; a panel update selects the published pivot slot.
++    typedef struct packed {
++        logic        valid;
++        logic [5:0]  dst_col;
++        logic [15:0] source_seq;
++        logic [31:0] scalar;
++        logic [63:0] remaining_rows;
++    } update_request_t;
++    wire [P-1:0][15:0] source_seq;
++    wire [P-1:0][63:0] panel_rows, issued_rows;
+     wire [P-1:0][5:0] panel_col;
+     wire [P-1:0][31:0] panel_scalar;
+     wire [P-1:0] panel_issue,panel_read;
+@@ -118,7 +128,7 @@
+         .read_stripe(panel_fetch),.stripe_addr(panel_stripe),.slice,.scale(scale_mask),
+         .inverse,.denominator(panel_denom),.divide(panel_divide),.grant(div_grant[0]),
+         .div_done(div_done[0]),.quotient,.remaining(panel_rows),.scalar(panel_scalar),
+-        .issue(panel_issue),.consumed(used),.pending(|inflight),.finished(panel_finished));
++        .issue(panel_issue),.consumed(issued_rows),.pending(|inflight),.finished(panel_finished));
+     assign div_request=panel?{{(P-1){1'b0}},panel_divide}:gs_request;
+     wire [P-1:0][31:0] div_num=panel?{{(32*(P-1)){1'b0}},32'h3f800000}:coefficient;
+     assign diagonal=panel?{{(32*(P-1)){1'b0}},panel_denom}:gs_denominator;
+@@ -129,18 +139,19 @@
+     wire [P-1:0][L-1:0][31:0] source_value;
+     peg_source_load #(.P(P),.L(L),.SLOTS(SOURCE_SLOTS)) source_load (
+         .clk,.rst(source_rst),.cancel(rst),.dispatch(start && !resume_sources),
+-        .panel,.panel_slot(panel_k),.panel_slice(retired_slice),
++        .panel,.panel_slot(source_seq[0][5:0]),.panel_slice(retired_slice),
+         .panel_write(scale_retired[owner]),.panel_data(products[owner]),
+         .cmd_index,.cmd_valid(cmd_valid && !panel),.cmd_key,.cmd_rows,.cmd_users,
+         .req_valid(source_wants_req),.req_ready(cache_ready && within_window),.req_key(),.req_rows(),
+         .resp_valid(cache_valid),.resp_ready(loader_ready),.resp_last(cache_last),.resp_mask(cache_mask),.resp_row(cache_row),.resp_value(cache_value),
+-        .op_seq,.read_row(source_row),.final_issue(retire_source),.allocated,.source_ready,
++        .op_seq(source_seq),.read_row(source_row),.final_issue(retire_source),.allocated,.source_ready,
+         .read_value(source_value),.drained(source_drained)
+     );
+     for(genvar p=0;p<P;p++) begin: engine
++        wire update_request_t update_req;
+         logic partial,drain;
+         logic [63:0] remaining;
+-        wire [63:0] rows=panel?panel_rows[p]:partial?remaining:op_rows[p];
++
+         // GESSM reuses the descriptor scalar word for pivot row and diagonal presence.
+         wire [5:0] pivot_row=op_scalar[p][5:0];
+         wire has_diag=op_scalar[p][6];
+@@ -157,20 +168,32 @@
+         wire can_issue=phase==RUN && op_valid[p] && (!gessm || apply_update) && (!drain || inflight[p]==0);
+         assign wait_src[p]=gessm?waiting_source:(can_issue && !source_ready[p]);
+         assign wait_unrequested[p]=wait_src[p] && !allocated[p];
+-        assign issue[p]=panel?panel_issue[p]:(can_issue && source_ready[p]);
+-        wire [L-1:0][63:0] consumed;
+-        logic [63:0] issued_rows;
++        // Select the producer once. The lane datapath and the feedback
++        // mask below have the same contract for all four task types.
++        assign update_req.valid = panel ? panel_issue[p] : can_issue && source_ready[p];
++        assign update_req.dst_col = panel ? panel_col[p] : op_col[p];
++        assign update_req.source_seq = panel ? {10'd0, panel_k} : op_seq[p];
++        assign update_req.scalar = panel ? panel_scalar[p] :
++                                      gessm ? coefficient[p] : op_scalar[p];
++        assign update_req.remaining_rows = panel ? panel_rows[p] :
++                                              partial ? remaining : op_rows[p];
++        assign source_seq[p] = update_req.source_seq;
++        assign issue[p] = update_req.valid;
++
++        wire [L-1:0][63:0] lane_rows;
++        logic [63:0] fired_rows;
+         always_comb begin
+-            issued_rows=0;
+-            for(int b=0;b<L;b++) issued_rows |= consumed[b];
+-        end
+-        assign used[p]=issued_rows;
+-        assign finish_op[p]=!panel && issue[p] && (rows & ~issued_rows)==0;
++            fired_rows = '0;
++            for (int b=0; b<L; b++) fired_rows |= lane_rows[b];
++        end
++        assign issued_rows[p] = fired_rows;
++        wire [63:0] next_rows = update_req.remaining_rows & ~issued_rows[p];
++        assign finish_op[p] = !panel && issue[p] && next_rows == 0;
+         always_ff @(posedge clk) begin
+             if(rst || start) begin op_index[p]<=0;partial<=0;drain<=0;end
+             else if(skip_op[p]) op_index[p]<=op_index[p]+1'b1;
+             else if(!panel && issue[p]) begin
+-                remaining<=rows & ~issued_rows;
++                remaining<=next_rows;
+                 partial<=!finish_op[p]; drain<=finish_op[p];
+                 if(finish_op[p]) op_index[p]<=op_index[p]+1'b1;
+             end
+@@ -180,11 +203,11 @@
+             logic found;
+             always_comb begin
+                 selected=b; found=0;
+-                for(int g=64/L-1;g>=0;g--) if(rows[g*L+b]) begin selected=g*L+b;found=1;end
++                for(int g=64/L-1;g>=0;g--) if(update_req.remaining_rows[g*L+b]) begin selected=g*L+b;found=1;end
+             end
+             assign source_row[p][b]=(b==0 && gessm && !apply_update)?pivot_row:selected;
+-            assign consumed[b]=found?(64'h1<<selected):0;
+-            assign lane_active[p][b]=issue[p] && found;
++            assign lane_active[p][b] = update_req.valid && found;
++            assign lane_rows[b] = lane_active[p][b] ? (64'h1 << selected) : 64'd0;
+             wire [8/L-1:0][31:0] half_words;
+             for(genvar h=0;h<8/L;h++) assign stripe_out[p][h*L+b]=half_words[h];
+             wire scaling=panel && owner==p && scale_mask[b];
+@@ -192,12 +215,12 @@
+             peg_lane #(.P(P),.B(b)) lane(.clk,.rst,
+                 .load(load_valid && load_ready && physical_stripe[$clog2(P)-1:0]==p),
+                 .fetch((fetch && physical_stripe[$clog2(P)-1:0]==p) || (panel_fetch && owner==p)),.fire(lane_active[p][b]),
+-                .stripe(panel_fetch?panel_stripe:physical_stripe),.load_words(load_data),.store_words(half_words),.row(scaling?6'(slice*L+b):selected),.col(panel?panel_col[p]:op_col[p]),
++                .stripe(panel_fetch?panel_stripe:physical_stripe),.load_words(load_data),.store_words(half_words),.row(scaling?6'(slice*L+b):selected),.col(update_req.dst_col),
+                 .scale_fire(scaling),.scale_retired(scale_retired[p][b]),.product(products[p][b]),
+                 .aux_read((panel?panel_read[p]:aux_read) && read_aux[$clog2(L)-1:0]==b),
+                 .aux_write(aux_write && pivot_row[$clog2(L)-1:0]==b),.aux_value(quotient),.aux_row(read_aux),
+                 .value(scaling?stripe_out[p][(slice[0]?L:0)+b]:source_value[p][b]),
+-                .scalar(scaling?inverse:panel?panel_scalar[p]:gessm?coefficient[p]:op_scalar[p]),.pending(inflight[p][b]));
++                .scalar(scaling ? inverse : update_req.scalar),.pending(inflight[p][b]));
+         end
+     end
+     always_ff @(posedge clk) begin

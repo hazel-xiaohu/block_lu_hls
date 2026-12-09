@@ -1,0 +1,111 @@
+--- a/panel_step.sv
++++ b/panel_step.sv
+@@ -27,2 +27,3 @@
+     input logic pending,
++    output wire [P-1:0][63:0] next_source_rows,
+     output logic finished
+@@ -73,2 +74,4 @@
+                              (state==GROUP_READ && candidate[p]!=0));
++        assign next_source_rows[p]=state==GROUP_CAPTURE ? candidate[p] :
++                                   state==UPDATE ? (remaining[p] & ~consumed[p]) : remaining[p];
+         assign issue[p]=run && state==UPDATE && remaining[p]!=0;
+--- a/gessm_step.sv
++++ b/gessm_step.sv
+@@ -6,2 +6,4 @@
+     input logic grant,div_done,last_packet,
++    input logic diag_available,
++    output wire prefetch_update,
+     output logic read_workspace,write_workspace,divide,apply_update,skip,error,waiting_source,
+@@ -14,2 +16,5 @@
+     endfunction
++    // The divider samples the diagonal on grant; its WAIT state can prefetch updates.
++    assign prefetch_update=state==APPLY || state==WAIT_DIV ||
++             (state==WAIT_SOURCE && source_ready && diag_available && has_diag && diag==32'h3f800000);
+     assign read_workspace=state==READ_W && valid && prior_retired;
+@@ -29,3 +34,3 @@
+             end
+-            WAIT_SOURCE: if(!needs_slot || source_ready) begin
++            WAIT_SOURCE: if(!needs_slot || (source_ready && (!has_diag || diag_available))) begin
+                 if(!has_diag || tiny(diag)) state<=FAILED;
+--- a/peg_source_load.sv
++++ b/peg_source_load.sv
+@@ -23,2 +23,4 @@
+     input logic [P-1:0][L-1:0][5:0] read_row,
++    input logic [P-1:0][L-1:0][5:0] prefetch_row,
++    output wire [P-1:0][L-1:0] read_hit,
+     input logic [P-1:0] final_issue,
+@@ -34,37 +36,12 @@
+     logic [15:0] sequence_tag[SLOTS];
+-`ifdef PEG_BOARD_ROW_RAM
+-    // One write per row. Repeated rows in a response take the last
+-    // enabled word, as in the original sequential assignment loop.
+-    wire [31:0] read_by_row[P][64];
+     wire storing = !rst && !cancel && !dispatch;
+-    wire receive = resp_valid && resp_ready && (|users_left[filling]);
+-    wire [SLOT_BITS-1:0] write_slot = panel ? panel_slot[SLOT_BITS-1:0] : filling;
+-    for (genvar r=0; r<64; r++) begin : row_memory
+-        (* ram_style="distributed" *) logic [31:0] entry[SLOTS];
+-        logic enable;
+-        logic [31:0] data;
+-        always_comb begin
+-            enable = 0;
+-            data = 0;
+-            if (panel) begin
+-                enable = (panel_slice == r/L) && panel_write[r%L];
+-                data = panel_data[r%L];
+-            end else if (receive) begin
+-                for (int i=0; i<4; i++) begin
+-                    if (resp_mask[i] && resp_row[i][5:0] == r) begin
+-                        enable = 1;
+-                        data = resp_value[i];
+-                    end
+-                end
+-            end
+-        end
+-        always_ff @(posedge clk)
+-            if (storing && enable) entry[write_slot] <= data;
+-        for (genvar owner=0; owner<P; owner++)
+-            assign read_by_row[owner][r] = entry[panel ? panel_slot[SLOT_BITS-1:0] :
+-                                                        op_seq[owner][SLOT_BITS-1:0]];
+-    end
+-`else
+-    logic [31:0] values[SLOTS][64];
+-`endif
++    wire live_return = !panel && storing && (|users_left[filling]);
++    wire beat_fits;
++    peg_source_banks #(.P(P),.L(L),.SLOTS(SLOTS)) banks (
++        .clk,.reset_transfer(!outstanding),.panel,.store_enable(storing),
++        .receive(live_return && outstanding && resp_valid),
++        .write_slot(panel ? panel_slot[SLOT_BITS-1:0] : filling),
++        .panel_slot(panel_slot[SLOT_BITS-1:0]),.panel_slice,.panel_write,.panel_data,
++        .resp_mask,.resp_row,.resp_value,.beat_fits,.op_seq,.read_row,.prefetch_row,
++        .read_value,.hit(read_hit));
+     wire [SLOT_BITS-1:0] next_slot = cmd_index[SLOT_BITS-1:0];
+@@ -75,3 +52,3 @@
+     assign req_rows = cmd_rows;
+-    assign resp_ready = outstanding && !rst;
++    assign resp_ready = outstanding && !rst && (!live_return || beat_fits);
+     assign drained = (!running || !cmd_valid) && !outstanding && users_left == '0;
+@@ -82,9 +59,2 @@
+         assign source_ready[p] = allocated[p] && complete[slot];
+-        for (genvar lane=0; lane<L; lane++) begin : lane_read
+-`ifdef PEG_BOARD_ROW_RAM
+-            assign read_value[p][lane] = read_by_row[p][read_row[p][lane]];
+-`else
+-            assign read_value[p][lane] = values[panel?panel_slot[SLOT_BITS-1:0]:slot][read_row[p][lane]];
+-`endif
+-        end
+     end
+@@ -119,11 +89,3 @@
+             end
+-`ifdef PEG_BOARD_ROW_RAM
+-            if (!panel && resp_valid && resp_ready && users_left[filling] != 0) begin
+-`else
+-            if(panel) begin
+-                for(int b=0;b<L;b++) if(panel_write[b]) values[panel_slot[SLOT_BITS-1:0]][L*panel_slice+b]<=panel_data[b];
+-            end else if (resp_valid && resp_ready && users_left[filling] != 0) begin
+-                for (int i=0; i<4; i++)
+-                    if (resp_mask[i]) values[filling][resp_row[i][5:0]] <= resp_value[i];
+-`endif
++            if (live_return && resp_valid && resp_ready) begin
+                 if (resp_last) complete[filling] <= 1;

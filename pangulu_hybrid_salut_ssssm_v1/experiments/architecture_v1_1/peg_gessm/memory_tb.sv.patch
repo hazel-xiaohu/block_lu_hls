@@ -1,0 +1,71 @@
+--- memory_tb.sv
++++ memory_tb.sv
+@@ -23,6 +23,16 @@
+     logic [31:0] strobe;
+     int arm,invalid;
+     logic identity_certified;
++    int divisions,skip_steps,issue_pes,peak_pes;
++    always @(posedge clk) begin
++        if(task_valid && task_ready) begin divisions<=0;skip_steps<=0;issue_pes<=0;peak_pes<=0;end
++        else begin
++            divisions<=divisions+$countones(tile.pe.div_done);
++            skip_steps<=skip_steps+$countones(tile.pe.skip_op);
++            issue_pes<=issue_pes|tile.pe.issue;
++            if($countones(tile.pe.issue)>peak_pes) peak_pes<=$countones(tile.pe.issue);
++        end
++    end
+     bit take_identity, inplace;
+     int pe_dispatches, dma_commands, identity_completions;
+     ssssm_memory_tile #(.P(P),.SOURCE_SLOTS(64)) tile(.identity_certified,.column_map,.cmd_index,.cmd_valid,.cmd_key,.cmd_rows,.cmd_users,.op_index,.op_valid,.op_seq,.op_col,.op_scalar,.op_rows,
+@@ -133,7 +143,7 @@
+             if(fd==0 || $fscanf(fd,"%d",cert)!=1) $fatal(1,"missing plan certificate");
+             $fclose(fd);
+             identity_certified=cert && !$test$plusargs("disable");
+-            take_identity=identity_certified;
++            take_identity=identity_certified && id>=150000;
+             inplace=take_identity && $test$plusargs("inplace");
+             src_idx=reuse?2048:0; dst_idx=inplace?src_idx:(reuse?0:2048);
+             if(id==150226 && $test$plusargs("faults")) invalid=3;
+@@ -167,22 +177,31 @@
+                     end
+                 end
+             end
+-            task_desc='0; task_desc.gid=id; task_desc.opcode=invalid==2 ? GETRF : SSSSM;
++            task_desc='0; task_desc.gid=id; task_desc.opcode=id<150000 ? GESSM : (invalid==2 ? GETRF : SSSSM);
+             base_tile=id>=150000?0:7; extra_tiles=id>=150000?31:0;
+             allow_fill=id==83 || id==85;
+             task_desc.tile_inner=base_tile;
+             task_desc.rows=id==83?9:64; task_desc.cols=id==83?13:64;
+             task_desc.inner_dim=id==83?2:64;
++            if(id<150000) begin
++                task_desc.rows=id==101?13:id==111?3:id>=109?2:64;
++                task_desc.cols=id==107?64:id==111?4:id>=109?2:5;
++                task_desc.inner_dim=task_desc.rows;
++            end
+             src=src_idx*32; dst=dst_idx*32; variant=arm; task_valid=1;
+             @(posedge clk); if(!task_ready) $fatal(1,"dispatch blocked");
+             @(negedge clk); task_valid=0; src='1; dst='1; variant=3; identity_certified=0; task_desc='0;
+             do @(negedge clk); while(!result_valid);
+             repeat(3) begin
+-                if(!result_valid || task_ready || result_gid!==id || result_status!==(invalid>=3?3:invalid))
++                if(!result_valid || task_ready || result_gid!==id || result_status!==(id==110?4:invalid>=3?3:invalid))
+                     $fatal(1,"result status case=%d status=%d",caseno,result_status);
+                 @(negedge clk);
+             end
+-            if(invalid) begin
++            if(id==110) begin
++                if(acks || identity_completions || writes || checked || pe_dispatches!=1 || dma_commands!=1)
++                    $fatal(1,"singular solve committed");
++                $display("GESSM_ERROR gid=110 status=4 ack=0 writes=0 PASS");
++            end else if(invalid) begin
+                 if(acks || (invalid<3 && loaded) || (invalid<4 && (checked || writes || filled)) ||
+                    (invalid==2 && reads) || (invalid==4 && bcount!=writes))
+                     $fatal(1,"failed transaction escaped");
+@@ -204,6 +223,7 @@
+                     if(src_req || src_beats || compute_span || request_count) $fatal(1,"false identity");
+                     for(int p=0;p<P;p++) if(op_count[p] || updates[p]) $fatal(1,"lost Micro-op");
+                 end else report_peg(id);
++                if(id<150000) $display("GESSM_RESULT gid=%0d cycles=%0d divisions=%0d skipped=%0d pe_mask=%0h peak_issue_pes=%0d",id,wall,divisions,skip_steps,issue_pes,peak_pes);
+                 $display("TILE_PATH %0d,%0d,%0d,%0d,%0d,%0d",id,take_identity,inplace,loaded,checked,acks);
+                 $display("MEM_RESULT %0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d",
+                     id,arm,nnz,read_fp32,reads,rbeats,lc,writes,wbeats,sc,filled,wall);

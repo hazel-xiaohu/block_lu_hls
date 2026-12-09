@@ -22,3 +22,7 @@ xsim.dir/
 __pycache__/
 *.pyc
 
+
+# Vivado floating-point simulation wrappers recreated by generate_sim_wrappers.tcl
+/baselines/architecture_v1.0/rtl/ip/*_ip.v
+/baselines/peg_4x4_source64_20261203/rtl/ip/*_ip.v

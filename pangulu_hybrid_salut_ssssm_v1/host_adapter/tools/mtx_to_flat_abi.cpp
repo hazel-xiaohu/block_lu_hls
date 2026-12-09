@@ -1,7 +1,11 @@
 #include "pb_mtx_flat_adapter.hpp"
+#include <algorithm>
 
 #include <cstdio>
 #include <cstdlib>
+#include <charconv>
+#include <cstring>
+#include <fstream>
 
 namespace {
 
@@ -24,18 +28,23 @@ constexpr pb_hls_u32 kBoardStagedLaneWords = 16384U;
 static void usage(const char *name)
 {
     std::fprintf(stderr,
-        "usage: %s MATRIX.mtx OUT.bin [NB] [identity|ORDER.ord]\n", name);
+        "usage: %s MATRIX.mtx OUT.bin|- [NB] [identity|ORDER.ord] [host_arena_MiB] [block_map.csv]\n", name);
 }
 
 int main(int argc, char **argv)
 {
-    if (argc < 3 || argc > 5) {
+    if (argc < 3 || argc > 7) {
         usage(argv[0]);
         return 2;
     }
     pb_mtx_flat_options options;
     if (argc >= 4) options.nb = static_cast<pb_hls_u32>(std::strtoul(argv[3], nullptr, 10));
     if (argc >= 5) options.order_path = argv[4];
+    if (argc >= 6) {
+        const char *end = argv[5]+std::strlen(argv[5]);
+        auto r=std::from_chars(argv[5],end,options.arena_mb);
+        if (r.ec!=std::errc{} || r.ptr!=end || !options.arena_mb) return 2;
+    }
     pb_mtx_flat_image image;
     pb_mtx_flat_report report;
     std::string error;
@@ -45,7 +54,7 @@ int main(int argc, char **argv)
                      rc, error.c_str());
         return 1;
     }
-    rc = pb_mtx_flat_write_binary(argv[2], image, error);
+    rc = std::strcmp(argv[2],"-")==0 ? 0 : pb_mtx_flat_write_binary(argv[2], image, error);
     if (rc != 0) {
         std::fprintf(stderr, "PB_MTX_FLAT_ERROR stage=write rc=%d %s\n",
                      rc, error.c_str());
@@ -60,6 +69,25 @@ int main(int argc, char **argv)
                 image.active_block_count, image.matrix_count, image.task_count,
                 image.edge_count, report.max_matrix_nnz, report.max_packed_words,
                 static_cast<unsigned long long>(report.total_packed_words), argv[2]);
+    if (argc==7) {
+        std::ofstream map(argv[6]); map<<"id,bi,bj\n";
+        for(unsigned i=0;i<report.active_block_slots.size();++i){
+            unsigned slot=report.active_block_slots[i];
+            map<<i<<','<<slot/image.block_count<<','<<slot%image.block_count<<'\n';
+        }
+        map.close(); if(!map)return 1;
+    }
+    unsigned kinds[4]={}, max_col=0, max_ptr=0;
+    for (const auto &t:image.tasks) { if(t.kind>3) return 4; ++kinds[t.kind]; }
+    for (const auto &m:image.matrices) {
+        max_ptr=std::max(max_ptr,m.ptr_length);
+        for(unsigned j=0;j<m.cols;++j) {
+            const auto *p=image.pack_ptr_pool.data()+m.pack_ptr_offset;
+            max_col=std::max(max_col,p[j+1]-p[j]);
+        }
+    }
+    std::printf("PB_POOL_PROFILE ptr_words=%zu pack_words=%zu lane_words_per_bank=%zu max_block_ptr=%u max_col_words_per_bank=%u getrf=%u gessm=%u tstrf=%u ssssm=%u\n",
+        image.ptr_pool.size(),image.pack_ptr_pool.size(),image.lane0_pool.size(),max_ptr,max_col,kinds[0],kinds[1],kinds[2],kinds[3]);
     if (image.task_count > kLegacyStage6MaxTasks ||
         image.edge_count > kLegacyStage6MaxEdges) {
         std::printf("PB_MTX_FLAT_LEGACY_STAGE6_EXCEEDED tasks=%u edges=%u "

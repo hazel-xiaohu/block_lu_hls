@@ -82,6 +82,7 @@ struct pb_mtx_flat_options {
 };
 
 struct pb_mtx_flat_report {
+    std::vector<pb_hls_u32> active_block_slots; // host diagnostics only, not PBFA ABI
     pb_hls_u32 input_nnz = 0U;
     pb_hls_u32 symbolic_l_nnz = 0U;
     pb_hls_u32 symbolic_u_nnz = 0U;

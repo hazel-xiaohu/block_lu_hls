@@ -1,0 +1,80 @@
+--- a/peg.sv
++++ b/peg.sv
+@@ -92,2 +92,3 @@
+     wire [P-1:0][L-1:0][31:0] products;
++    wire [P-1:0][63:0] next_panel_rows;
+     logic [3:0] retired_slice;
+@@ -101,3 +102,3 @@
+         .inverse,.denominator(panel_denom),.divide(panel_divide),.grant(div_grant[0]),
+-        .div_done(div_done[0]),.quotient,.remaining(panel_rows),.scalar(panel_scalar),
++        .div_done(div_done[0]),.quotient,.next_source_rows(next_panel_rows),.remaining(panel_rows),.scalar(panel_scalar),
+         .issue(panel_issue),.consumed(used),.pending(|inflight),.finished(panel_finished));
+@@ -109,3 +110,9 @@
+     wire [P-1:0] allocated,source_ready;
+-    wire [P-1:0][L-1:0][5:0] source_row;
++    wire [P-1:0][L-1:0][5:0] source_row,prefetch_row;
++    wire [P-1:0][L-1:0] read_hit,bank_hit;
++    logic [P-1:0] address_valid;
++    always_ff @(posedge clk)
++        address_valid <= (source_rst || rst) ? '0 : ({P{panel}} | op_valid);
++    for(genvar p=0;p<P;p++) assign read_hit[p]=bank_hit[p] & {L{address_valid[p]}};
++
+     wire [P-1:0][L-1:0][31:0] source_value;
+@@ -119,2 +126,3 @@
+         .op_seq,.read_row(source_row),.final_issue(retire_source),.allocated,.source_ready,
++        .prefetch_row,.read_hit(bank_hit),
+         .read_value(source_value),.drained(source_drained)
+@@ -122,2 +130,6 @@
+     for(genvar p=0;p<P;p++) begin: engine
++        logic [15:0] head_index;
++        // A resident successor can start immediately from IDLE. Present
++        // descriptor zero on START so its source read can use that edge.
++        assign op_index[p] = start ? 16'd0 : head_index;
+         logic partial,drain;
+@@ -131,4 +143,5 @@
+         assign gs_denominator[p]=source_value[p][0];
++        wire prefetch_update;
+         gessm_step step(.clk,.reset(rst || start),.valid(gessm && phase==RUN && op_valid[p]),
+-            .prior_retired(inflight[p]==0),.source_ready(source_ready[p]),.needs_slot,.has_diag,
++            .prior_retired(inflight[p]==0),.source_ready(source_ready[p]),.diag_available(read_hit[p][0]),.prefetch_update,.needs_slot,.has_diag,
+             .has_rows(|op_rows[p]),.workspace_value(stripe_out[p][pivot_row[2:0]]),
+@@ -141,3 +154,5 @@
+         assign wait_unrequested[p]=wait_src[p] && !allocated[p];
+-        assign issue[p]=panel?panel_issue[p]:(can_issue && source_ready[p]);
++        wire [L-1:0] bank_has_rows;
++        wire operands_ready = &(read_hit[p] | ~bank_has_rows);
++        assign issue[p]=operands_ready && (panel?panel_issue[p]:(can_issue && source_ready[p]));
+         wire [L-1:0][63:0] consumed;
+@@ -148,7 +163,7 @@
+         end
+-        assign used[p]=issued_rows;
++        assign used[p]=issue[p] ? issued_rows : 0;
+         assign finish_op[p]=!panel && issue[p] && (rows & ~issued_rows)==0;
+         always_ff @(posedge clk) begin
+-            if(rst || start) begin op_index[p]<=0;partial<=0;drain<=0;end
+-            else if(skip_op[p]) op_index[p]<=op_index[p]+1'b1;
++            if(rst || start) begin head_index<=0;partial<=0;drain<=0;end
++            else if(skip_op[p]) head_index<=head_index+1'b1;
+             else if(!panel && issue[p]) begin
+@@ -156,8 +171,18 @@
+                 partial<=!finish_op[p]; drain<=finish_op[p];
+-                if(finish_op[p]) op_index[p]<=op_index[p]+1'b1;
+-            end
+-        end
++                if(finish_op[p]) head_index<=head_index+1'b1;
++            end
++        end
++        wire [63:0] next_rows=panel ? next_panel_rows[p] :
++                                issue[p] ? rows & ~issued_rows : rows;
+         for(genvar b=0;b<L;b++) begin: bank
++            logic [5:0] ahead;
++            always_comb begin
++                ahead=b;
++                for(int g=64/L-1;g>=0;g--) if(next_rows[g*L+b]) ahead=6'(g*L+b);
++            end
++            assign prefetch_row[p][b]=(b==0 && gessm && !panel && !prefetch_update) ? pivot_row : ahead;
++
+             logic [5:0] selected;
+             logic found;
++            assign bank_has_rows[b]=found;
+             always_comb begin

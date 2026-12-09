@@ -1,0 +1,11 @@
+--- source_model.svh
++++ source_model.svh
+@@ -61,7 +61,7 @@
+             fd=$fopen($sformatf("%0d.op%0d",gid,p),"r");if(!fd) $fatal;
+             n=0;
+             while($fscanf(fd,"%h %h %h %h",seq,col,value,rows)==4) begin
+-                if(n>=OP_CAPACITY || seq>=request_count || col%P!=p || rows==0) $fatal;
++                if(n>=OP_CAPACITY || (seq>=request_count && !(seq==65535 && gid<150000 && rows==0 && value<64)) || col%P!=p || (rows==0 && gid>=150000)) $fatal;
+                 operations[p][n].seq=seq;operations[p][n].col=col;
+                 operations[p][n].scalar=value;operations[p][n].rows=rows;n++;
+             end

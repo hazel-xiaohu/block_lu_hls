@@ -1,0 +1,16 @@
+id,requested,matrix,n,stored_entries,role,path
+M1,adder_dcop_42,adder_dcop_42,1813,11246,numerical,data1/adder_dcop_42/adder_dcop_42.mtx
+M2,rdb2048_noL,rdb2048_noL,2048,12032,numerical,data5/rdb2048_noL/rdb2048_noL.mtx
+M3,meg1,meg1,2904,58142,numerical,data5/meg1/meg1.mtx
+M4,circuit_2,circuit_2,4510,21199,numerical,data1/circuit_2/circuit_2.mtx
+M5,G62,G62,7000,14000,numerical,data2/G62/G62.mtx
+M6,cryg10000,cryg10000,10000,49699,numerical,data5/cryg10000/cryg10000.mtx
+M7,dtoc,dtoc,24993,34986,numerical,data2/dtoc (1)/dtoc/dtoc.mtx
+M8,bcsstk37,bcsstm37,25503,14765,capacity_only,data2/bcsstm37/bcsstm37.mtx
+M9,rajat15,rajat15,37261,443573,numerical,data5/rajat15/rajat15.mtx
+M10,TSOPFRS,TSOPF_RS_b39_c30,60098,1079986,numerical,data5/TSOPF_RS_b39_c30/TSOPF_RS_b39_c30.mtx
+M11,Baumann,Baumann,112211,760631,numerical,data4/Baumann/Baumann.mtx
+M12,mac_econ_fwd,mac_econ_fwd500,206500,1273389,numerical,data4/mac_econ_fwd500/mac_econ_fwd500.mtx
+M13,largebasis,largebasis,440020,5560100,numerical,data4/largebasis/largebasis.mtx
+M14,mc2depi,mc2depi,525825,2100225,numerical,data4/mc2depi/mc2depi.mtx
+M15,ASIC680k,ASIC_680k,682862,3871773,numerical,data4/ASIC_680k/ASIC_680k.mtx

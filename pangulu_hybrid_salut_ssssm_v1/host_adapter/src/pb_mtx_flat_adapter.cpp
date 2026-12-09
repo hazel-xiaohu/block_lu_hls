@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <memory>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -10,13 +12,15 @@
 namespace {
 
 struct ArenaOwner {
-    std::vector<uint8_t> bytes;
+    std::unique_ptr<void, decltype(&std::free)> bytes{nullptr,&std::free};
     pb_arena_t arena{};
     bool init(size_t mb)
     {
+        if (!mb || mb > SIZE_MAX/(1024U*1024U)) return false;
         const size_t n = mb * 1024U * 1024U;
-        bytes.assign(n, 0U);
-        return pb_arena_init(&arena, bytes.data(), bytes.size()) == 0;
+        // Preserve zero initialization without eagerly touching unused host pages.
+        bytes.reset(std::calloc(1,n));
+        return bytes && pb_arena_init(&arena, bytes.get(), n) == 0;
     }
 };
 
@@ -333,6 +337,7 @@ int pb_mtx_flat_build(const char *matrix_path,
                                    runtime.successor_ids + runtime.edge_count);
     }
     report.input_nnz = input.nnz;
+    report.active_block_slots.assign(lu.block_reverse,lu.block_reverse+lu.active_block_count);
     report.symbolic_l_nnz = analysis.symbolic.lower.nnz;
     report.symbolic_u_nnz = analysis.symbolic.upper.nnz;
 

@@ -1,0 +1,241 @@
+--- memory_tb.sv
++++ memory_tb.sv
+@@ -35,28 +35,33 @@
+     end
+     bit take_identity, inplace;
+     int pe_dispatches, dma_commands, identity_completions;
+-    ssssm_memory_tile #(.P(P),.SOURCE_SLOTS(64)) tile(.identity_certified,.column_map,.cmd_index,.cmd_valid,.cmd_key,.cmd_rows,.cmd_users,.op_index,.op_valid,.op_seq,.op_col,.op_scalar,.op_rows,
++    int id;
++    `include "panel_model.svh"
++    ssssm_memory_tile #(.P(P),.SOURCE_SLOTS(64)) tile(.dst_u(64'd131072),.pivot_eps(id>=106?32'h358637bd:32'h3e000000),
++        .panel_k,.panel_j,.panel_source_mask(is_getrf?pl[panel_k]:pa[panel_k]),.panel_target_mask(target_patterns),
++        .panel_u_present(u_stored),.panel_u(u_values),.panel_u_diag(external_diag),
++        .store_l_mask(pl[j]),.store_u_mask(pu[j]),.identity_certified,.column_map,.cmd_index,.cmd_valid,.cmd_key,.cmd_rows,.cmd_users,.op_index,.op_valid,.op_seq,.op_col,.op_scalar,.op_rows,
+         .req_valid,.req_ready,.req_key,.req_rows,.resp_valid,.resp_ready,.resp_last,.resp_mask,.resp_row,.resp_value,.clk,.rst,.task_valid,.task_ready,.task_desc,.variant,.src,.dst,
+         .result_valid,.result_ready,.result_gid,.result_status,.extra_tiles,.allow_fill,
+         .lookup_tile,.value_tile,.j,.k,.vcol,.vr,.values_valid(1'b1),.values,.l_source_mask,
+         .a_target_mask(planner_target_mask),.u_column_mask,.u_coeff,.add_valid,.add_ready,.added,.nfill,.nfill_valid,
+         .m_axi_ddr_ARVALID(av),.m_axi_ddr_ARREADY(ar),.m_axi_ddr_ARADDR(ra),.m_axi_ddr_ARLEN(al),
+         .m_axi_ddr_RVALID(rv),.m_axi_ddr_RREADY(rr),.m_axi_ddr_RLAST(rl),.m_axi_ddr_RDATA(rdata),
+-        .m_axi_ddr_RID('0),.m_axi_ddr_RRESP(invalid==3 ? 2'b10 : 2'b00),.m_axi_ddr_RUSER('0),
++        .m_axi_ddr_RID('0),.m_axi_ddr_RRESP(invalid==3 || inject_read ? 2'b10 : 2'b00),.m_axi_ddr_RUSER('0),
+         .m_axi_ddr_AWVALID(wav),.m_axi_ddr_AWREADY(war),.m_axi_ddr_AWADDR(wa),.m_axi_ddr_AWLEN(wal),
+         .m_axi_ddr_WVALID(wv),.m_axi_ddr_WREADY(wr),.m_axi_ddr_WDATA(wdata),.m_axi_ddr_WSTRB(strobe),
+         .m_axi_ddr_WLAST(wl),.m_axi_ddr_BVALID(bv),.m_axi_ddr_BREADY(br),
+-        .m_axi_ddr_BRESP(invalid==4 ? 2'b10 : 2'b00),.m_axi_ddr_BUSER('0),.m_axi_ddr_BID('0));
+-
+-    logic [255:0] mem[0:4095],expect_mem[0:1032],gold[0:511];
++        .m_axi_ddr_BRESP(invalid==4 || bad_b ? 2'b10 : 2'b00),.m_axi_ddr_BUSER('0),.m_axi_ddr_BID('0));
++
++    logic [255:0] mem[0:8191],expect_mem[0:2065],gold[0:511];
+     logic [63:0] fill_gold[0:4095];
+     int cycle=0,rt=0,wt=0,rd=0,wd=0,ridx,widx,src_idx,dst_idx;
+     int reads,writes,rbeats,wbeats,bcount,loaded,checked,filled,reported,acks;
+     int read_fp32, physical_nnz;
+-    bit [1032:0] read_seen, write_seen;
++    bit [1032:0] read_seen;bit [2065:0] write_seen;
+     logic [63:0] csc_masks[64];
+     assign planner_target_mask = arm==0 ? a_target_mask : csc_masks[j];
+-    int start_cycle,phase_start,lc,sc,wall,casefile,ni,no,nf,nnz,caseno,id,reuse;
++    int start_cycle,phase_start,lc,sc,wall,casefile,ni,no,nf,nnz,caseno,reuse;
+     assign ar=rt==0;
+     assign rv=rt!=0 && rd==0;
+     assign rl=rt==1;
+@@ -88,22 +93,39 @@
+             rt<=rt-1; ridx<=ridx+1; rbeats<=rbeats+1;
+         end
+         if(wav && war) begin
+-            if(wa%32 || wa/32<dst_idx || wa/32+wal>=dst_idx+no || wa%4096+(wal+1)*32>4096)
++            if(wa%32 || wa/32<(second_image?4096:dst_idx) || wa/32+wal>=(second_image?4096+len_u:dst_idx+(is_getrf?len_l:no)) || wa%4096+(wal+1)*32>4096)
+                 $fatal(1,"bad AW burst");
+             writes<=writes+1; wt<=wal+1; widx<=wa/32; wd<=2;
+         end
+         if(wd) wd<=wd-1;
+         if(wv && wr) begin
+             if(wl !== (wt==1) || strobe!=='1) $fatal(1,"bad W beat");
+-            if(write_seen[widx-dst_idx]) $fatal(1,"repeated write");
+-            write_seen[widx-dst_idx]<=1;
++            if(write_seen[second_image?widx-4096+len_l:widx-dst_idx]) $fatal(1,"repeated write");
++            write_seen[second_image?widx-4096+len_l:widx-dst_idx]<=1;
+             mem[widx]<=wdata; widx<=widx+1; wt<=wt-1; wbeats<=wbeats+1;
+             if(wl) bv<=1;
+         end
+         if(bv && br) begin bv<=0; bcount<=bcount+1; end
+-        if(tile.load_valid && tile.load_ready) loaded<=loaded+1;
++        if(tile.factor_ack && (!nfill_valid || nfill!==0)) $fatal(1,"GETRF structure completion");
++        if(tile.load_valid && tile.load_ready) begin
++            loaded<=loaded+1;
++            if(tile.sparse_load) begin
++                if(loaded>=stripe_count || tile.load_addr!==expected_addr[loaded] ||
++                   tile.fixed_packet[272:265]!==pa[tile.load_addr[5:0]][8*tile.load_addr[8:6]+:8])
++                    $fatal(1,"sparse Load address or mask gid=%0d",id);
++            end
++        end
++        if(tile.request_valid && tile.request_ready) begin
++            if(requested>=stripe_count || tile.request_addr!==expected_addr[requested])
++                $fatal(1,"Commit request gid=%0d",id);
++            requested<=requested+1;
++        end
+         if(tile.store_valid && tile.store_ready) begin
+-            if(checked>=512 || tile.store_data!==gold[checked])
++            int pos,c,g;
++            c=(checked%512)/8;g=checked%8;pos=g*64+c;
++            if(is_getrf && tile.store_mask!==(checked>=512?pu[c][8*g+:8]:pl[c][8*g+:8]))
++                $fatal(1,"GETRF output mask gid=%0d",id);
++            if(checked>=(is_getrf?1024:512) || tile.store_data!==(is_getrf?(checked>=512?gold_u[pos]:gold[pos]):gold[tile.sparse_commit?expected_addr[checked]:checked]))
+                 $fatal(1,"PE mismatch case=%d stripe=%d",caseno,checked);
+             checked<=checked+1;
+         end
+@@ -123,7 +145,7 @@
+         if(tile.dma_start) phase_start<=cycle;
+         if(tile.dma_done) begin
+             if(tile.dma_mode<2 || tile.dma_mode==4) lc<=cycle-phase_start+1;
+-            else sc<=cycle-phase_start+1;
++            else sc<=sc+cycle-phase_start+1;
+         end
+         if((tile.ack_valid && tile.ack_ready) || tile.identity_ack) begin
+             if(bcount!=writes || wbeats!=(inplace?0:no) || rt || wt || bv || invalid)
+@@ -135,22 +157,40 @@
+ 
+     initial begin
+         repeat(10) @(negedge clk);rst=0;
+-        casefile=$fopen("io_cases.txt","r");
++        if($test$plusargs("baseline")) force tile.tstrf_options=3'd0;
++        if($test$plusargs("load_only")) force tile.tstrf_options=3'd1;
++        if($test$plusargs("commit_only")) force tile.tstrf_options=3'd2;
++        if($test$plusargs("both_io")) force tile.tstrf_options=3'd3;
++        if($test$plusargs("edge_suite")) casefile=$fopen("edge_cases.txt","r");
++        else if($test$plusargs("fixed_read_error") || $test$plusargs("fixed_write_error") || $test$plusargs("bad_csc") || $test$plusargs("fixed_alias")) casefile=$fopen("fixed_faults.txt","r");
++        else if($test$plusargs("short_suite")) casefile=$fopen("tstrf_cases.txt","r");
++        else if($test$plusargs("fail_l") || $test$plusargs("fail_u")) casefile=$fopen("fault_cases.txt","r");
++        else casefile=$fopen("io_cases.txt","r");
+         while($fscanf(casefile,"%d %d %d %d %d %d %d %d %d",
+                 caseno,id,arm,ni,no,nf,nnz,reuse,invalid)==9) begin
+             int fd,cert;
++            #1; if(is_panel) begin
++                $readmemh($sformatf("%0d.pa",id-100),pa);$readmemh($sformatf("%0d.pl",id-100),pl);
++                $readmemh($sformatf("%0d.pu",id-100),pu);$readmemh($sformatf("%0d.u",id-100),upper);
++                if(is_getrf) begin
++                    $readmemh($sformatf("%0d.gu",id-100),gold_u);
++                    fd=$fopen($sformatf("%0d.lengths",id),"r");
++                    if($fscanf(fd,"%d %d",len_l,len_u)!=2 || len_l+len_u!=no) $fatal;
++                    $fclose(fd);
++                end
++            end
+             fd=$fopen($sformatf("%0d.identity",id),"r");
+             if(fd==0 || $fscanf(fd,"%d",cert)!=1) $fatal(1,"missing plan certificate");
+             $fclose(fd);
+             identity_certified=cert && !$test$plusargs("disable");
+             take_identity=identity_certified && id>=150000;
+             inplace=take_identity && $test$plusargs("inplace");
+-            src_idx=reuse?2048:0; dst_idx=inplace?src_idx:(reuse?0:2048);
++            src_idx=reuse?2048:0; dst_idx=(inplace || (id==108 && $test$plusargs("fixed_alias")))?src_idx:(reuse?0:2048);
+             if(id==150226 && $test$plusargs("faults")) invalid=3;
+             if(id==150258 && $test$plusargs("faults")) invalid=4;
+             pe_dispatches=0; dma_commands=0; identity_completions=0;
+             if(!reuse) begin
+-                for(int i=0;i<4096;i++) mem[i]='x;
++                for(int i=0;i<8192;i++) mem[i]='x;
+                 $readmemh($sformatf("io_%0d.input",caseno),mem,0,ni-1);
+             end else begin
+                 // Poison the destination; the only valid source is the previous AXI write.
+@@ -159,6 +199,9 @@
+             $readmemh($sformatf("io_%0d.output",caseno),expect_mem,0,no-1);
+             $readmemh($sformatf("io_%0d.ref",caseno),gold);
+             if(nf) $readmemh($sformatf("io_%0d.fills",caseno),fill_gold,0,nf-1);
++            stripe_count=0;requested=0;
++            if(is_tstrf) for(int c=0;c<64;c++) for(int g=0;g<8;g++)
++                if(pa[c][8*g+:8]!=0) begin expected_addr[stripe_count]=g*64+c;stripe_count++;end
+             read_seen=0; write_seen=0; physical_nnz=-1; read_fp32=0;
+             reads=0; writes=0; rbeats=0; wbeats=0; bcount=0; loaded=0; checked=0;
+             filled=0; reported=0; acks=0; lc=0; sc=0; wall=0;
+@@ -177,6 +220,20 @@
+                     end
+                 end
+             end
++            if(bad_csc) begin
++                int lo,hi;
++                bit corrupted;
++                corrupted=0;
++                for(int c=63;c>=0;c--) begin
++                    lo=mem[src_idx+c/8][(c%8)*32+:32];
++                    hi=mem[src_idx+(c+1)/8][((c+1)%8)*32+:32];
++                    if(!corrupted && hi-lo>=2) begin
++                        mem[src_idx+9+(lo+1)/4][((lo+1)%4)*64+:32]=mem[src_idx+9+lo/4][(lo%4)*64+:32];
++                        corrupted=1;
++                    end
++                end
++                if(!corrupted) $fatal(1,"missing malformed CSC test setup");
++            end
+             task_desc='0; task_desc.gid=id; task_desc.opcode=id<150000 ? GESSM : (invalid==2 ? GETRF : SSSSM);
+             base_tile=id>=150000?0:7; extra_tiles=id>=150000?31:0;
+             allow_fill=id==83 || id==85;
+@@ -188,16 +245,33 @@
+                 task_desc.cols=id==107?64:id==111?4:id>=109?2:5;
+                 task_desc.inner_dim=task_desc.rows;
+             end
++            #1; if(is_panel) begin
++                task_desc.opcode=is_getrf?GETRF:TSTRF;
++                task_desc.rows=id<=102?13:64;
++                task_desc.cols=is_getrf?task_desc.rows:(id>=108?64:10);
++                task_desc.inner_dim=is_getrf?task_desc.rows:task_desc.cols;
++            end
+             src=src_idx*32; dst=dst_idx*32; variant=arm; task_valid=1;
+             @(posedge clk); if(!task_ready) $fatal(1,"dispatch blocked");
+             @(negedge clk); task_valid=0; src='1; dst='1; variant=3; identity_certified=0; task_desc='0;
+             do @(negedge clk); while(!result_valid);
+             repeat(3) begin
+-                if(!result_valid || task_ready || result_gid!==id || result_status!==(id==110?4:invalid>=3?3:invalid))
++                if(!result_valid || task_ready || result_gid!==id || result_status!==(bad_csc?1:(inject_read || inject_write || fail_factor)?3:id==110?4:invalid>=3?3:invalid))
+                     $fatal(1,"result status case=%d status=%d",caseno,result_status);
+                 @(negedge clk);
+             end
+-            if(id==110) begin
++            if(bad_csc) begin
++                if(acks || writes || checked || dma_commands!=1) $fatal(1,"invalid pattern committed");
++                $display("FIXED_PATTERN_ERROR ack=0 PASS");
++            end else if(inject_read || inject_write) begin
++                if(acks || bcount!=writes || (inject_read && (checked || writes)) ||
++                   (inject_write && (checked!=stripe_count || wbeats!=no))) $fatal(1,"TSTRF error escaped");
++                $display("FIXED_ERROR read=%0d write=%0d ack=0 PASS",inject_read,inject_write);
++            end else if(fail_factor) begin
++                if(acks || checked!=($test$plusargs("fail_u")?1024:512) ||
++                   wbeats!=($test$plusargs("fail_u")?no:len_l) || bcount!=writes) $fatal(1,"factor error escaped");
++                $display("FACTOR_WRITE_ERROR gid=%0d second=%0d ack=0 PASS",id,second_image);
++            end else if(id==110) begin
+                 if(acks || identity_completions || writes || checked || pe_dispatches!=1 || dma_commands!=1)
+                     $fatal(1,"singular solve committed");
+                 $display("GESSM_ERROR gid=110 status=4 ack=0 writes=0 PASS");
+@@ -212,18 +286,27 @@
+                 $display("REJECTED id=%0d injection=%0d PASS",id,invalid);
+             end else begin
+                 if(acks!=1 || filled!=nf || reported!=nf ||
+-                    identity_completions!=int'(take_identity) || dma_commands!=(inplace?0:2) ||
+-                    pe_dispatches!=int'(!take_identity) || loaded!=(take_identity?0:512) ||
+-                    checked!=(take_identity?0:512) || read_fp32!=(inplace?0:nnz) ||
++                    identity_completions!=int'(take_identity) || dma_commands!=(inplace?0:is_getrf?3:2) ||
++                    pe_dispatches!=int'(!take_identity) || loaded!=(take_identity?0:tile.sparse_load?stripe_count:512) ||
++                    requested!=(tile.sparse_commit?stripe_count:0) || checked!=(take_identity?0:tile.sparse_commit?stripe_count:is_getrf?1024:512) || read_fp32!=(inplace?0:nnz) ||
+                     rbeats!=(inplace?0:ni) || wbeats!=(inplace?0:no) ||
+                     (inplace ? (lc!=0 || sc!=0) : (lc<=0 || sc<=0))) $fatal(1,"tile accounting %d",id);
+-                for(int i=0;i<no;i++) if(mem[dst_idx+i]!==expect_mem[i])
++                for(int i=0;i<no;i++) if(mem[is_getrf && i>=len_l?4096+i-len_l:dst_idx+i]!==expect_mem[i])
+                     $fatal(1,"commit mismatch case=%d beat=%d",caseno,i);
+                 if(take_identity) begin
+                     if(src_req || src_beats || compute_span || request_count) $fatal(1,"false identity");
+                     for(int p=0;p<P;p++) if(op_count[p] || updates[p]) $fatal(1,"lost Micro-op");
+                 end else report_peg(id);
+-                if(id<150000) $display("GESSM_RESULT gid=%0d cycles=%0d divisions=%0d skipped=%0d pe_mask=%0h peak_issue_pes=%0d",id,wall,divisions,skip_steps,issue_pes,peak_pes);
++                if(is_panel) begin
++                    int expected_scaled;
++                    expected_scaled=0;
++                    for(int col=0;col<published+empty_cols;col++)
++                        expected_scaled+=$countones(is_getrf ? pl[col] & ~(64'hffff_ffff_ffff_ffff >> (63-col)) : pa[col]);
++                    if(scaled!=expected_scaled || src_beats || src_req || published+empty_cols!=(is_getrf?(id==100?13:64):(id>=108?64:10))) $fatal(1,"publication count");
++                    if(is_tstrf) $display("TSTRF_STAGES %0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d",id,tile.tstrf_options,loaded,checked,published,empty_cols,divisions,scaled,wall);
++                    $display("PANEL_RESULT gid=%0d cycles=%0d columns=%0d scaled=%0d cross_cycles=%0d peak=%0d images=%0d",id,wall,published,scaled,cross_updates,peak_pes,is_getrf?2:1);
++                end
++                if(id<150000 && !is_panel) $display("GESSM_RESULT gid=%0d cycles=%0d divisions=%0d skipped=%0d pe_mask=%0h peak_issue_pes=%0d",id,wall,divisions,skip_steps,issue_pes,peak_pes);
+                 $display("TILE_PATH %0d,%0d,%0d,%0d,%0d,%0d",id,take_identity,inplace,loaded,checked,acks);
+                 $display("MEM_RESULT %0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d",
+                     id,arm,nnz,read_fp32,reads,rbeats,lc,writes,wbeats,sc,filled,wall);
